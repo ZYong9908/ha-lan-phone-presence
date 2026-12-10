@@ -1,0 +1,14 @@
+{
+  "domain": "lan_phone_presence",
+  "name": "LAN Phone Presence",
+  "categories": ["presence_location.network_presence"],
+  "codeowners": ["@ZYong9908"],
+  "config_flow": true,
+  "connectivity": ["network"],
+  "documentation": "https://github.com/ZYong9908/ha-lan-phone-presence",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/ZYong9908/ha-lan-phone-presence/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

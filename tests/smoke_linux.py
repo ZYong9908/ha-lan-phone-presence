@@ -1,0 +1,179 @@
+"""Exercise the real network backend and a clean Home Assistant Core instance."""
+
+import asyncio
+import logging
+import sys
+from ipaddress import IPv4Address
+
+from homeassistant import loader
+from homeassistant.bootstrap import async_load_base_functionality
+from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER, ConfigEntries
+from homeassistant.const import CONF_HOST, CONF_NAME, __version__
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
+
+DOMAIN = "lan_phone_presence"
+ENTITY = "sensor.example_phone_presence_observation"
+ADDRESS = "192.0.2.10"
+NEW_ADDRESS = "192.0.2.20"
+MAC = "02:00:00:00:00:10"
+
+
+async def run(*command):
+    process = await asyncio.create_subprocess_exec(*command)
+    assert await process.wait() == 0, command
+
+
+async def smoke_network(config_dir, peer):
+    # Import the same copy that the clean instance will load.
+    sys.path.insert(0, config_dir)
+    from custom_components.lan_phone_presence.models import ArpTrigger
+    from custom_components.lan_phone_presence.network import LinuxNetwork, parse_mac
+
+    network = await asyncio.to_thread(LinuxNetwork)
+    target = IPv4Address(ADDRESS)
+    mac = parse_mac(MAC)
+    route = await network.route(target)
+    assert route.interface == "ha-test0"
+    assert network.check_arp(route) is None
+    assert await network.ping(target, route)
+
+    async def peer_icmp(value):
+        await run(
+            "nsenter",
+            "-t",
+            peer,
+            "-n",
+            "sysctl",
+            "-qw",
+            f"net.ipv4.icmp_echo_ignore_all={value}",
+        )
+
+    await peer_icmp(1)
+    assert not await network.ping(target, route)
+    await run("ip", "-4", "neigh", "del", ADDRESS, "dev", route.interface)
+    receiver = await asyncio.create_subprocess_exec(
+        "nsenter",
+        "-t",
+        peer,
+        "-n",
+        sys.executable,
+        "-u",
+        "-c",
+        "import socket\n"
+        "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:\n"
+        "    s.bind(('192.0.2.10', 5353))\n"
+        "    s.settimeout(5)\n"
+        "    print('ready')\n"
+        "    print(s.recv(16).hex())\n",
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(6):
+            assert await receiver.stdout.readline() == b"ready\n"
+            udp = await network.arp_probe(target, route, mac, ArpTrigger.UDP, 1, 5353)
+            assert udp.sent and udp.issue is None and udp.reply is not None, udp
+            assert udp.reply.ip == target and udp.reply.mac == mac
+            assert udp.reply.trigger is ArpTrigger.UDP
+            assert await receiver.stdout.readline() == b"70696e67\n"
+            assert await receiver.wait() == 0
+    finally:
+        if receiver.returncode is None:
+            receiver.kill()
+            await receiver.wait()
+    direct = await network.arp_probe(target, route, mac, ArpTrigger.DIRECT_ARP, 1, 5353)
+    assert direct.sent and direct.issue is None and direct.reply is not None, direct
+    assert direct.reply.trigger is ArpTrigger.DIRECT_ARP
+    wrong_mac = parse_mac("02:00:00:00:00:99")
+    rejected = await network.arp_probe(
+        target, route, wrong_mac, ArpTrigger.DIRECT_ARP, 0.1, 5353
+    )
+    assert rejected.sent and rejected.issue is None and rejected.reply is None
+    await peer_icmp(0)
+    print("Synthetic link: ICMP, UDP payload, fresh ARP and MAC filtering passed.")
+
+
+async def state_is(hass, value):
+    async with asyncio.timeout(20):
+        while (state := hass.states.get(ENTITY)) is None or state.state != value:
+            await asyncio.sleep(0.1)
+    return state
+
+
+async def smoke_setup(hass):
+    form = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    assert form["type"] == FlowResultType.FORM
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"],
+        {CONF_NAME: "Example Phone", CONF_HOST: ADDRESS, "expected_mac": MAC},
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY, result
+    entry = result["result"]
+    await state_is(hass, "pending_home")
+    home = await state_is(hass, "home")
+    assert home.attributes["last_confirmation_evidence"] == "icmp_reply"
+    assert (await hass.config_entries.options.async_init(entry.entry_id))[
+        "type"
+    ] == FlowResultType.FORM
+
+    registry = er.async_get(hass)
+    before = registry.async_get(ENTITY)
+    form = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+    result = await hass.config_entries.flow.async_configure(
+        form["flow_id"],
+        {CONF_NAME: "Example Phone", CONF_HOST: NEW_ADDRESS, "expected_mac": MAC},
+    )
+    assert result.get("reason") == "reconfigure_successful", result
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.data[CONF_HOST] == NEW_ADDRESS
+    assert registry.async_get(ENTITY).id == before.id
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await state_is(hass, "home")
+    print(
+        f"HA {__version__}: add, ICMP arrival, options, reconfigure and reload passed."
+    )
+
+
+async def smoke_restore(hass):
+    observation = await state_is(hass, "pending_away")
+    assert observation.attributes["last_confirmed_state"] == "home"
+    assert observation.attributes["pending_reason"] == "restored_home"
+    entries = hass.config_entries.async_entries(DOMAIN)
+    assert len(entries) == 1
+    assert entries[0].data[CONF_HOST] == NEW_ADDRESS
+    await hass.config_entries.async_remove(entries[0].entry_id)
+    assert hass.states.get(ENTITY) is None
+    assert not hass.config_entries.async_entries(DOMAIN)
+    print(f"HA {__version__}: persisted restoration and removal passed.")
+
+
+async def main(config_dir, phase, peer):
+    if phase == "setup":
+        await smoke_network(config_dir, peer)
+    hass = HomeAssistant(config_dir)
+    loader.async_setup(hass)
+    hass.config.skip_pip = True
+    hass.config_entries = ConfigEntries(hass, {})
+    try:
+        assert await async_load_base_functionality(hass)
+        assert await async_setup_component(hass, "homeassistant", {})
+        await hass.async_start()
+        if phase == "setup":
+            await smoke_setup(hass)
+        else:
+            [entry] = hass.config_entries.async_entries(DOMAIN)
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await smoke_restore(hass)
+    finally:
+        await hass.async_stop()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(main(*sys.argv[1:]))

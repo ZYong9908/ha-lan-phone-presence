@@ -1,0 +1,296 @@
+"""Test Home Assistant flows, entity lifecycle, and Recorder behavior."""
+
+import asyncio
+from importlib.util import find_spec
+from ipaddress import IPv4Address
+from time import monotonic
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from homeassistant.components.recorder.db_schema import States, StatesMeta
+from homeassistant.config_entries import SOURCE_RECONFIGURE, SOURCE_USER
+from homeassistant.const import CONF_HOST, CONF_NAME
+from homeassistant.core import State
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
+from sqlalchemy import func, select
+
+from custom_components import lan_phone_presence
+from custom_components.lan_phone_presence import config_flow
+from custom_components.lan_phone_presence.const import (
+    ATTR_CONFIRMED_AT,
+    ATTR_CONFIRMED_STATE,
+    CONF_EXPECTED_MAC,
+    CONF_HOME_WINDOW,
+    CONF_ICMP,
+    CONF_UDP,
+    DEFAULT_OPTIONS,
+    DOMAIN,
+)
+from custom_components.lan_phone_presence.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+from custom_components.lan_phone_presence.models import (
+    ArpAttempt,
+    Issue,
+    Neighbor,
+    Route,
+)
+from custom_components.lan_phone_presence.network import ProbeError
+
+if find_spec("pytest_homeassistant"):
+    from pytest_homeassistant.common import MockConfigEntry, mock_restore_cache
+    from pytest_homeassistant.components.recorder.common import (
+        async_wait_recording_done,
+    )
+else:
+    from pytest_homeassistant_custom_component.common import (
+        MockConfigEntry,
+        mock_restore_cache,
+    )
+    from pytest_homeassistant_custom_component.components.recorder.common import (
+        async_wait_recording_done,
+    )
+
+FIRST = "192.0.2.10"
+SECOND = "192.0.2.20"
+MAC = "02:00:00:00:00:10"
+ENTITY = "sensor.example_phone_presence_observation"
+ROUTE = Route("test0", IPv4Address("192.0.2.2"), bytes.fromhex("020000000002"))
+
+
+@pytest.fixture
+def backend(monkeypatch, enable_custom_integrations):
+    async def route(target):
+        if target == IPv4Address("203.0.113.10"):
+            raise ProbeError(Issue.NOT_ON_LINK)
+        return ROUTE
+
+    fake = Mock(
+        route=AsyncMock(side_effect=route),
+        check_ping=Mock(return_value=None),
+        check_arp=Mock(return_value=None),
+        neighbor=AsyncMock(
+            return_value=Neighbor(("REACHABLE",), bytes.fromhex(MAC.replace(":", "")))
+        ),
+        ping=AsyncMock(return_value=False),
+        arp_probe=AsyncMock(return_value=ArpAttempt(sent=True)),
+    )
+    monkeypatch.setattr(lan_phone_presence, "LinuxNetwork", lambda: fake)
+    monkeypatch.setattr(config_flow, "LinuxNetwork", lambda: fake)
+    return fake
+
+
+async def add_phone(hass, host=FIRST, name="Example Phone", **fields):
+    form = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    assert form["type"] == FlowResultType.FORM
+    return await hass.config_entries.flow.async_configure(
+        form["flow_id"], {CONF_NAME: name, CONF_HOST: host, **fields}
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "mac", "field", "error"),
+    [
+        ("2001:db8::1", "", CONF_HOST, "invalid_ipv4"),
+        ("256.0.2.1", "", CONF_HOST, "invalid_ipv4"),
+        ("224.0.0.1", "", CONF_HOST, "invalid_ipv4"),
+        (FIRST, "01:00:00:00:00:00", CONF_EXPECTED_MAC, "invalid_mac"),
+        ("203.0.113.10", "", CONF_HOST, Issue.NOT_ON_LINK),
+    ],
+)
+async def test_config_flow_rejects_invalid_or_routed_targets(
+    hass, backend, host, mac, field, error
+):
+    result = await add_phone(hass, host=host, expected_mac=mac)
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {field: error}
+
+
+async def test_duplicate_and_concurrent_add(hass, backend):
+    one, two = await asyncio.gather(
+        add_phone(hass, expected_mac=MAC.upper().replace(":", "-")),
+        add_phone(hass, name="Same address"),
+    )
+    assert {one["type"], two["type"]} == {
+        FlowResultType.CREATE_ENTRY,
+        FlowResultType.FORM,
+    }
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+    duplicate = await add_phone(hass, host=f" {FIRST} ")
+    assert duplicate["errors"] == {CONF_HOST: "already_configured"}
+
+
+async def test_reconfigure_keeps_entity_and_duplicate_check(hass, backend):
+    result = await add_phone(hass, expected_mac=MAC)
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    entry = result["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    identity = entry.unique_id
+    registry = er.async_get(hass)
+    previous = registry.async_get(ENTITY)
+    assert previous is not None
+    await add_phone(hass, host=SECOND, name="Second Phone")
+    form = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+    duplicate = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {CONF_NAME: "Renamed Phone", CONF_HOST: SECOND}
+    )
+    assert duplicate["errors"] == {CONF_HOST: "already_configured"}
+    updated = await hass.config_entries.flow.async_configure(
+        form["flow_id"], {CONF_NAME: "Renamed Phone", CONF_HOST: "192.0.2.30"}
+    )
+    assert updated["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.unique_id == identity
+    assert entry.data[CONF_HOST] == "192.0.2.30"
+    assert CONF_EXPECTED_MAC not in entry.data
+    assert registry.async_get(ENTITY).id == previous.id
+    assert len(er.async_entries_for_config_entry(registry, entry.entry_id)) == 1
+    backend.route.assert_any_await(IPv4Address("192.0.2.30"))
+
+
+async def test_options_validation_and_reload(hass, backend):
+    entry = (await add_phone(hass))["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    previous = entry.runtime_data
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    assert form["type"] == FlowResultType.FORM
+    disabled = DEFAULT_OPTIONS | {CONF_ICMP: False, CONF_UDP: False}
+    invalid = await hass.config_entries.options.async_configure(
+        form["flow_id"], disabled
+    )
+    assert invalid["errors"] == {"base": "no_initial_probe"}
+    valid = DEFAULT_OPTIONS | {CONF_HOME_WINDOW: 50}
+    result = await hass.config_entries.options.async_configure(form["flow_id"], valid)
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.options == valid
+    assert entry.runtime_data is not previous
+
+
+async def test_unload_cancels_only_its_phone_and_coalesces_refreshes(hass, backend):
+    first = (await add_phone(hass))["result"]
+    second = (await add_phone(hass, host=SECOND, name="Second Phone"))["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def ping(target, _route):
+        if str(target) != FIRST:
+            return True
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    backend.ping.side_effect = ping
+    backend.ping.reset_mock()
+    coordinator = first.runtime_data
+    in_flight = asyncio.create_task(coordinator.async_refresh())
+    await started.wait()
+    concurrent = asyncio.create_task(coordinator.async_refresh())
+    await asyncio.sleep(0)
+    assert backend.ping.await_count == 1
+    await hass.config_entries.async_remove(first.entry_id)
+    await asyncio.gather(in_flight, concurrent, return_exceptions=True)
+    assert cancelled.is_set()
+    await second.runtime_data.async_refresh()
+    assert (
+        hass.states.get("sensor.second_phone_presence_observation").state
+        == "pending_home"
+    )
+    assert hass.states.get(ENTITY) is None
+
+
+@pytest.mark.parametrize(
+    ("restored", "starting_state", "confirmed"),
+    [
+        (None, "unknown", None),
+        ("home", "pending_away", "home"),
+        ("pending_away", "pending_away", "home"),
+        ("away", "away", "away"),
+    ],
+)
+async def test_restore_uses_only_this_observation(
+    hass, backend, restored, starting_state, confirmed
+):
+    hass.states.async_set("binary_sensor.example_phone_presence", "on")
+    if restored:
+        mock_restore_cache(
+            hass, [State(ENTITY, restored, {ATTR_CONFIRMED_AT: "prior"})]
+        )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Example Phone",
+        data={CONF_HOST: FIRST, CONF_NAME: "Example Phone"},
+        unique_id="synthetic-phone",
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    state = hass.states.get(ENTITY)
+    assert state.state == starting_state
+    assert state.attributes.get(ATTR_CONFIRMED_STATE) == confirmed
+    assert hass.states.get("binary_sensor.example_phone_presence").state == "on"
+
+
+async def test_recorder_gets_new_rows_only_for_decisions(recorder_mock, hass, backend):
+    clock = 0
+    # Inject scan times via the clock held by this entry's scanner.
+    entry = (await add_phone(hass))["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    coordinator = entry.runtime_data
+    coordinator.scanner._clock = lambda: clock
+
+    clock = monotonic() + 10
+    backend.ping.return_value = True
+    await coordinator.async_refresh()
+    clock += 5
+    await coordinator.async_refresh()
+    state = hass.states.get(ENTITY)
+    assert state.state == "home"
+
+    def count_rows():
+        with recorder_mock.get_session() as session:
+            return session.scalar(
+                select(func.count())
+                .select_from(States)
+                .join(StatesMeta, States.metadata_id == StatesMeta.metadata_id)
+                .where(StatesMeta.entity_id == ENTITY)
+            )
+
+    await async_wait_recording_done(hass)
+    rows = await hass.async_add_executor_job(count_rows)
+    assert rows == 3
+    for _ in range(5):
+        clock += 5
+        await coordinator.async_refresh()
+    assert hass.states.get(ENTITY) is state
+    await async_wait_recording_done(hass)
+    assert await hass.async_add_executor_job(count_rows) == rows
+
+
+async def test_diagnostics_redact_device_addresses_and_report_capability(
+    hass, backend, caplog
+):
+    backend.check_arp.return_value = Issue.ARP_CAPTURE_DENIED
+    backend.arp_probe.return_value = ArpAttempt(
+        sent=True, issue=Issue.ARP_CAPTURE_DENIED
+    )
+    entry = (await add_phone(hass, expected_mac=MAC))["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    for _ in range(3):
+        await entry.runtime_data.async_refresh()
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert report["interface"] == ROUTE.interface
+    assert report["arp_capture_issue"] == Issue.ARP_CAPTURE_DENIED
+    assert report["latest_scan"]["evidence"] == "probe_error"
+    assert FIRST not in str(report)
+    assert MAC not in str(report)
+    assert caplog.text.count(Issue.ARP_CAPTURE_DENIED) == 1

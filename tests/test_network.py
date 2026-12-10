@@ -1,0 +1,257 @@
+"""Test ARP filtering, Linux command failures, and the per-phone probe schedule."""
+
+import asyncio
+import socket
+from ipaddress import IPv4Address
+from struct import pack
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from custom_components.lan_phone_presence import network
+from custom_components.lan_phone_presence.const import DEFAULT_OPTIONS
+from custom_components.lan_phone_presence.models import (
+    ArpAttempt,
+    ArpReply,
+    ArpTrigger,
+    Evidence,
+    Issue,
+    Neighbor,
+    Presence,
+    Route,
+)
+from custom_components.lan_phone_presence.scanner import PhoneScanner
+
+TARGET = IPv4Address("192.0.2.10")
+PHONE_MAC = bytes.fromhex("020000000010")
+OTHER_MAC = bytes.fromhex("020000000020")
+ROUTE = Route("test0", IPv4Address("192.0.2.2"), bytes.fromhex("020000000002"))
+
+
+def arp_frame(*, opcode=2, ip=TARGET, mac=PHONE_MAC, protocol=0x0806, recipient=ROUTE):
+    return pack(
+        "!6s6sHHHBBH6s4s6s4s",
+        recipient.mac,
+        mac,
+        protocol,
+        1,
+        0x0800,
+        6,
+        4,
+        opcode,
+        mac,
+        ip.packed,
+        recipient.mac,
+        recipient.source.packed,
+    )
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        arp_frame(opcode=1),
+        arp_frame(ip=IPv4Address("192.0.2.20")),
+        arp_frame(mac=OTHER_MAC),
+        arp_frame(protocol=0x0800),
+        arp_frame(recipient=Route("test0", ROUTE.source, OTHER_MAC)),
+        arp_frame()[:-1],
+    ],
+)
+def test_arp_filters_unrelated_frames(frame):
+    assert (
+        network.match_arp_reply(frame, TARGET, ROUTE, PHONE_MAC, 110, ArpTrigger.UDP)
+        is None
+    )
+
+
+@pytest.mark.parametrize("expected", [PHONE_MAC, None])
+def test_arp_accepts_expected_phone(expected):
+    matched = network.match_arp_reply(
+        arp_frame(), TARGET, ROUTE, expected, 110, ArpTrigger.UDP
+    )
+    assert matched == ArpReply(TARGET, PHONE_MAC, 110, ArpTrigger.UDP)
+
+
+async def test_arp_kernel_timestamp_filters_queued_and_late_frames():
+    reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    now = 10_000
+    capture = Mock()
+    capture.fileno.return_value = reader.fileno()
+    timestamps = iter((now - 1, now + 1_000_000_000, now + 10))
+
+    def recv(*_args):
+        reader.recv(1)
+        stamp = pack("=qq", 0, next(timestamps))
+        return (
+            arp_frame(),
+            [(socket.SOL_SOCKET, network._SO_TIMESTAMPNS_NEW, stamp)],
+            0,
+            None,
+        )
+
+    capture.recvmsg.side_effect = recv
+    with reader, writer:
+        for _ in range(3):
+            writer.send(b"x")
+        found = await network._receive_arp(
+            capture, TARGET, ROUTE, PHONE_MAC, now, 0.1, ArpTrigger.UDP
+        )
+    assert found is not None
+    assert found.observed_at_ns == now + 10
+    assert capture.recvmsg.call_count == 3
+
+
+async def test_raw_permission_uses_cache_without_claiming_a_reply(monkeypatch):
+    monkeypatch.setattr(network, "_open_arp", Mock(side_effect=PermissionError))
+    send = AsyncMock()
+    monkeypatch.setattr(network, "_send_udp", send)
+    backend = network.LinuxNetwork()
+    udp = await backend.arp_probe(TARGET, ROUTE, PHONE_MAC, ArpTrigger.UDP, 1, 5353)
+    direct = await backend.arp_probe(
+        TARGET, ROUTE, PHONE_MAC, ArpTrigger.DIRECT_ARP, 1, 5353
+    )
+    assert udp == ArpAttempt(sent=True, issue=Issue.ARP_CAPTURE_DENIED)
+    assert direct == ArpAttempt(issue=Issue.ARP_CAPTURE_DENIED)
+    send.assert_awaited_once_with(TARGET, ROUTE, 5353)
+
+
+@pytest.mark.parametrize(
+    ("result", "issue"),
+    [
+        ((1, b"", b""), None),
+        ((1, b"", b"Permission denied"), Issue.PING_FAILED),
+        ((2, b"", b""), Issue.PING_FAILED),
+        (TimeoutError(), Issue.PING_TIMEOUT),
+        (FileNotFoundError(), Issue.PING_FAILED),
+    ],
+)
+async def test_ping_distinguishes_no_reply_from_os_errors(monkeypatch, result, issue):
+    backend = network.LinuxNetwork()
+    backend._ping = "/usr/bin/ping"
+    if isinstance(result, tuple):
+        run = AsyncMock(return_value=result)
+    else:
+        run = AsyncMock(side_effect=result)
+    monkeypatch.setattr(network, "_run", run)
+    if issue:
+        with pytest.raises(network.ProbeError) as err:
+            await backend.ping(TARGET, ROUTE)
+        assert err.value.issue == issue
+    else:
+        assert await backend.ping(TARGET, ROUTE) is False
+
+
+async def test_probe_process_is_killed_on_cancellation(monkeypatch):
+    started = asyncio.Event()
+
+    async def communicate():
+        started.set()
+        await asyncio.Future()
+
+    process = Mock(returncode=None, communicate=communicate, wait=AsyncMock())
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+    )
+    task = asyncio.create_task(network._run("ping"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    process.kill.assert_called_once()
+    process.wait.assert_awaited_once()
+
+
+async def test_probe_process_is_reaped_when_cancelled_during_launch(monkeypatch):
+    launching = asyncio.Event()
+    launch_finished = asyncio.Event()
+    process = Mock(returncode=None, communicate=AsyncMock(), wait=AsyncMock())
+
+    async def spawn(*_args, **_kwargs):
+        launching.set()
+        await launch_finished.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    task = asyncio.create_task(network._run("ping"))
+    await launching.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    launch_finished.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    process.communicate.assert_not_awaited()
+    process.kill.assert_called_once()
+    process.wait.assert_awaited_once()
+
+
+@pytest.fixture
+def backend():
+    return Mock(
+        route=AsyncMock(return_value=ROUTE),
+        neighbor=AsyncMock(return_value=Neighbor(("DELAY",), PHONE_MAC)),
+        ping=AsyncMock(return_value=False),
+        arp_probe=AsyncMock(return_value=ArpAttempt(sent=True)),
+        check_arp=Mock(return_value=None),
+    )
+
+
+async def test_probe_schedule_and_cache_have_distinct_evidence(backend):
+    now = 0
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_OPTIONS, lambda: now)
+    first = await scanner.scan(Presence.HOME)
+    assert first.udp_sent and not first.direct_arp_sent
+    assert first.no_reply and first.evidence == Evidence.NEIGHBOR_CACHE
+    now = 15
+    assert not (await scanner.scan(Presence.HOME)).udp_sent
+    now = 16
+    candidate = await scanner.scan(Presence.PENDING_AWAY)
+    assert candidate.udp_sent and candidate.direct_arp_sent
+    now = 25
+    cooled = await scanner.scan(Presence.PENDING_AWAY)
+    assert not cooled.udp_sent and not cooled.direct_arp_sent
+    backend.ping.return_value = True
+    now = 61
+    direct_ping = await scanner.scan(Presence.HOME)
+    assert direct_ping.evidence == Evidence.ICMP_REPLY
+    assert not direct_ping.udp_sent and not direct_ping.direct_arp_sent
+
+
+async def test_mac_conflict_and_capability_failure_cannot_confirm(backend):
+    backend.neighbor.return_value = Neighbor(("REACHABLE",), OTHER_MAC)
+    backend.ping.return_value = True
+    backend.check_arp.return_value = Issue.ARP_CAPTURE_DENIED
+    backend.arp_probe.return_value = ArpAttempt(
+        sent=True, issue=Issue.ARP_CAPTURE_DENIED
+    )
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_OPTIONS)
+    sample = await scanner.scan(Presence.UNKNOWN)
+    assert sample.udp_sent
+    assert sample.evidence == Evidence.PROBE_ERROR
+    assert not sample.no_reply
+    assert sample.issues == (Issue.ICMP_MAC_UNVERIFIED, Issue.ARP_CAPTURE_DENIED)
+
+
+async def test_missing_ping_is_a_probe_error(backend):
+    backend.ping.side_effect = network.ProbeError(Issue.PING_MISSING)
+    sample = await PhoneScanner(backend, TARGET, None, DEFAULT_OPTIONS).scan(
+        Presence.UNKNOWN
+    )
+    assert sample.evidence == Evidence.PROBE_ERROR
+    assert not sample.no_reply
+
+
+@pytest.mark.parametrize(
+    ("routes", "issue"),
+    [
+        ([], Issue.ROUTE_UNAVAILABLE),
+        ([{"gateway": "192.0.2.1", "dev": "test0"}], Issue.NOT_ON_LINK),
+        ([{"type": "local", "dev": "lo"}], Issue.NOT_ON_LINK),
+        ([{"dst": str(TARGET)}], Issue.INTERFACE_UNAVAILABLE),
+    ],
+)
+async def test_linux_route_must_be_on_link(monkeypatch, routes, issue):
+    backend = network.LinuxNetwork()
+    monkeypatch.setattr(backend, "_ip_rows", AsyncMock(return_value=routes))
+    with pytest.raises(network.ProbeError) as err:
+        await backend.route(TARGET)
+    assert err.value.issue == issue

@@ -1,0 +1,77 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a phone",
+        "description": "Use a fixed IPv4 address or a DHCP reservation on the same local Ethernet segment as Home Assistant. If you enter a Wi-Fi MAC address, use the address shown by the phone for this Wi-Fi network.",
+        "data": {
+          "name": "Phone name",
+          "host": "IPv4 address",
+          "expected_mac": "Expected Wi-Fi MAC address (optional)"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure a phone",
+        "description": "Enter the current IPv4 address and, optionally, the MAC address shown by the phone for this Wi-Fi network.",
+        "data": {
+          "name": "Phone name",
+          "host": "IPv4 address",
+          "expected_mac": "Expected Wi-Fi MAC address (optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Enter a phone name.",
+      "invalid_ipv4": "Enter a unicast IPv4 address.",
+      "invalid_mac": "Enter a unicast MAC address such as 02:00:00:00:00:10.",
+      "already_configured": "This IPv4 address is already configured.",
+      "unsupported_platform": "LAN Phone Presence requires Home Assistant running on Linux.",
+      "ip_missing": "Install the ip command from iproute2 in the Home Assistant environment.",
+      "route_unavailable": "Home Assistant could not resolve the IPv4 route. Check the address, network connection and iproute2 installation.",
+      "not_on_link": "Use an address on the local IPv4 segment. ARP cannot identify the phone across a router.",
+      "interface_unavailable": "The route's interface is unavailable or has no usable IPv4 or Ethernet address.",
+      "not_ethernet": "The selected route needs an Ethernet interface that supports ARP."
+    },
+    "abort": {
+      "reconfigure_successful": "Phone settings updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Presence probe settings",
+        "description": "Configured polling starts each cycle after the previous scan finishes. The quiet interval for UDP doubles while home. Candidate ARP checks are at least 30 seconds apart. The maximum ARP wait is 1 second. Current diagnostic codes: {probe_issues}",
+        "data": {
+          "icmp_enabled": "Enable ICMP ping",
+          "udp_enabled": "Enable UDP probe",
+          "direct_arp_enabled": "Enable direct ARP confirmation while pending",
+          "udp_port": "UDP destination port",
+          "scan_interval": "Polling interval (seconds)",
+          "home_hits": "Fresh scans needed to confirm home",
+          "home_window": "Arrival confirmation window (seconds)",
+          "away_window": "Departure confirmation window (seconds)",
+          "udp_interval": "Minimum UDP interval per phone (seconds)",
+          "arp_wait": "ARP reply wait per probe (seconds)"
+        }
+      }
+    },
+    "error": {
+      "no_initial_probe": "Enable at least one of ICMP or UDP to start observing this phone.",
+      "home_window_too_short": "Allow more time than the required number of polling intervals between replies."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "presence_observation": {
+        "name": "Presence Observation",
+        "state": {
+          "unknown": "Unknown",
+          "home": "Home",
+          "away": "Away",
+          "pending_home": "Confirming arrival",
+          "pending_away": "Confirming departure"
+        }
+      }
+    }
+  }
+}
