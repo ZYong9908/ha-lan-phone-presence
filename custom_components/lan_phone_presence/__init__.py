@@ -27,10 +27,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PresenceEntry) -> bool:
         parse_mac(mac) if mac else None,
         options,
     )
-    entry.runtime_data = coordinator = PresenceCoordinator(
-        hass, entry, scanner, options
-    )
-    await coordinator.async_check_environment()
+    entry.runtime_data = PresenceCoordinator(hass, entry, scanner, options)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

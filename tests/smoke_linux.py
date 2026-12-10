@@ -102,7 +102,9 @@ async def state_is(hass, value):
     return state
 
 
-async def smoke_setup(hass):
+async def smoke_setup(hass, peer):
+    peer_ip = ("nsenter", "-t", peer, "-n", "ip", "-4", "addr")
+    await run(*peer_ip, "del", f"{ADDRESS}/24", "dev", "phone-test0")
     form = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -113,6 +115,10 @@ async def smoke_setup(hass):
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY, result
     entry = result["result"]
+    await state_is(hass, "unknown")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.runtime_data.last_sample.no_reply
+    await run(*peer_ip, "add", f"{ADDRESS}/24", "dev", "phone-test0")
     await state_is(hass, "pending_home")
     home = await state_is(hass, "home")
     assert home.attributes["last_confirmation_evidence"] == "icmp_reply"
@@ -120,6 +126,7 @@ async def smoke_setup(hass):
         "type"
     ] == FlowResultType.FORM
 
+    await run(*peer_ip, "add", f"{NEW_ADDRESS}/24", "dev", "phone-test0")
     registry = er.async_get(hass)
     before = registry.async_get(ENTITY)
     form = await hass.config_entries.flow.async_init(
@@ -136,7 +143,7 @@ async def smoke_setup(hass):
     assert await hass.config_entries.async_reload(entry.entry_id)
     await state_is(hass, "home")
     print(
-        f"HA {__version__}: add, ICMP arrival, options, reconfigure and reload passed."
+        f"HA {__version__}: offline add, ICMP arrival, options, reconfigure and reload passed."
     )
 
 
@@ -165,7 +172,7 @@ async def main(config_dir, phase, peer):
         assert await async_setup_component(hass, "homeassistant", {})
         await hass.async_start()
         if phase == "setup":
-            await smoke_setup(hass)
+            await smoke_setup(hass, peer)
         else:
             [entry] = hass.config_entries.async_entries(DOMAIN)
             assert await hass.config_entries.async_setup(entry.entry_id)

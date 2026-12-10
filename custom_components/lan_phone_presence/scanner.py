@@ -41,19 +41,6 @@ class PhoneScanner:
         self.route: Route | None = None
         self.capture_issue: Issue | None = None
 
-    async def check_environment(self) -> tuple[Issue, ...]:
-        """Evaluate runtime dependencies when loading an entry."""
-        try:
-            await self._get_route()
-        except ProbeError as err:
-            return (err.issue,)
-        issues = []
-        if self._options[CONF_ICMP] and (issue := self._network.check_ping()):
-            issues.append(issue)
-        if self.capture_issue:
-            issues.append(self.capture_issue)
-        return tuple(issues)
-
     async def _get_route(self) -> Route:
         try:
             route = await self._network.route(self._target)

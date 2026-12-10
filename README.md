@@ -7,7 +7,7 @@ Observe whether a phone is reachable over the local network from Home Assistant.
 ## Requirements
 
 - Home Assistant 2026.12.0 or later running on Linux. Home Assistant and the phone need direct access to the same IPv4 segment through an ARP-capable interface. Routed VLANs, most isolated container bridges, and Wi-Fi client isolation can prevent a direct observation.
-- The Home Assistant runtime needs `ip` from iproute2, including JSON output, and `ping` from iputils when ICMP is enabled. This integration uses the host tools and has zero additional Python dependencies.
+- The Home Assistant runtime needs `ip` and, when ICMP is enabled, `ping`. The integration supports iproute2 and iputils as well as the BusyBox commands shipped in Home Assistant Container. It has zero additional Python dependencies.
 - UDP and direct ARP confirmation use Linux packet sockets and kernel receive timestamps. The Home Assistant process needs `CAP_NET_RAW` for these modes. On Home Assistant Container, host networking commonly provides access to the phone's local segment. Check the capability and executable availability in the actual Core container, including on Home Assistant OS. This version was tested on standalone Linux Core.
 - Reserve an IPv4 address in DHCP or configure a stable address. For an optional expected MAC, use the actual address shown by the phone for its home Wi-Fi network. If the phone rotates its private address, update the reservation, address and expected MAC. For a phone that uses different addresses on multiple networks, each entry observes one address independently.
 
@@ -20,6 +20,8 @@ Observe whether a phone is reachable over the local network from Home Assistant.
 **Manual** · Copy `custom_components/lan_phone_presence` into the Home Assistant configuration directory under `custom_components`. Restart Home Assistant.
 
 Go to **Settings → Devices & services → Add integration → LAN Phone Presence**. Enter a phone name, the reserved IPv4 address, and optionally the Wi-Fi MAC. For example, use `192.0.2.10` and `02:00:00:00:00:10` as documentation placeholders. Repeat for each phone. Use **Configure** for probe settings and **Reconfigure** for the name, IP, or MAC. The entity stays registered when those values change.
+
+You can save or reconfigure an entry while the phone is offline. The background scanner checks the route after the entry is saved. See **Download diagnostics** for any route or interface problem.
 
 | Option | Default |
 | --- | --- |

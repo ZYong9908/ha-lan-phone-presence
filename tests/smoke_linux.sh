@@ -34,7 +34,6 @@ ip -4 addr add 192.0.2.2/24 dev ha-test0
 ip link set ha-test0 up
 nsenter -t "$peer" -n ip link set phone-test0 address 02:00:00:00:00:10 up
 nsenter -t "$peer" -n ip -4 addr add 192.0.2.10/24 dev phone-test0
-nsenter -t "$peer" -n ip -4 addr add 192.0.2.20/24 dev phone-test0
 
 mkdir "$config/custom_components"
 ln -s "$PWD/custom_components/lan_phone_presence" "$config/custom_components/lan_phone_presence"

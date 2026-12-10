@@ -55,10 +55,6 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
         self._initialized = False
         self._scan_task: asyncio.Task[Sample] | None = None
 
-    async def async_check_environment(self) -> None:
-        """Report dependency or permission problems when setting up."""
-        self._report_issues(await self.scanner.check_environment())
-
     @callback
     def async_restore(
         self,

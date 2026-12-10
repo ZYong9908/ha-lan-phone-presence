@@ -255,3 +255,65 @@ async def test_linux_route_must_be_on_link(monkeypatch, routes, issue):
     with pytest.raises(network.ProbeError) as err:
         await backend.route(TARGET)
     assert err.value.issue == issue
+
+
+@pytest.fixture
+def busybox_ip(monkeypatch):
+    calls = AsyncMock()
+    monkeypatch.setattr(network, "_run", calls)
+    backend = network.LinuxNetwork()
+    backend._ip = "/sbin/ip"
+    return backend, calls
+
+
+_BUSYBOX_USAGE = (
+    1,
+    b"",
+    b"BusyBox v1.37.0 multi-call binary.\n\nUsage: ip [OPTIONS] ...",
+)
+
+
+async def test_busybox_ip_queries_interface_and_neighbor(busybox_ip):
+    backend, calls = busybox_ip
+    calls.side_effect = [
+        _BUSYBOX_USAGE,
+        (0, b"192.0.2.10 dev test0  src 192.0.2.2 \n", b""),
+        (
+            0,
+            b"3: test0@peer: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP\n"
+            b"    link/ether 02:00:00:00:00:02 brd ff:ff:ff:ff:ff:ff\n",
+            b"",
+        ),
+        (
+            0,
+            b"192.0.2.10 lladdr 02:00:00:00:00:10 used 0/0/0 probes 0 REACHABLE\n",
+            b"",
+        ),
+    ]
+    route = await backend.route(TARGET)
+    assert route == ROUTE
+    assert await backend.neighbor(TARGET, route) == Neighbor(("REACHABLE",), PHONE_MAC)
+    assert [call.args[1:3] for call in calls.await_args_list] == [
+        ("-j", "-4"),
+        ("-4", "route"),
+        ("link", "show"),
+        ("-4", "neigh"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"192.0.2.10 via 192.0.2.1 dev test0 src 192.0.2.2\n",
+        b"local 192.0.2.10 dev lo src 192.0.2.10\n",
+        b"broadcast 192.0.2.10 dev test0 src 192.0.2.2\n",
+    ],
+)
+async def test_busybox_ip_rejects_targets_without_unicast_on_link_route(
+    busybox_ip, output
+):
+    backend, calls = busybox_ip
+    calls.side_effect = [_BUSYBOX_USAGE, (0, output, b"")]
+    with pytest.raises(network.ProbeError) as err:
+        await backend.route(TARGET)
+    assert err.value.issue == Issue.NOT_ON_LINK

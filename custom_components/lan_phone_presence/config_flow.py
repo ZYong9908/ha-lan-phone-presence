@@ -29,8 +29,7 @@ from .const import (
     DEFAULT_OPTIONS,
     DOMAIN,
 )
-from .models import Issue
-from .network import LinuxNetwork, ProbeError, parse_mac
+from .network import parse_mac
 
 _DEVICE_SCHEMA = vol.Schema(
     {
@@ -55,7 +54,7 @@ _OPTION_FIELDS = {
 
 
 class PhoneConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Configure one on-link IPv4 address per entry."""
+    """Configure one phone address per entry."""
 
     VERSION = 1
 
@@ -99,7 +98,7 @@ class PhoneConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            data, errors = await self._async_validate_device(user_input, entry)
+            data, errors = self._validate_device(user_input)
             if not errors:
                 if entry is None:
                     await self.async_set_unique_id(uuid4().hex)
@@ -125,14 +124,13 @@ class PhoneConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def _async_validate_device(
-        self, user_input: dict[str, Any], entry: ConfigEntry | None
+    def _validate_device(
+        self, user_input: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, str]]:
         errors: dict[str, str] = {}
         data = {CONF_NAME: user_input[CONF_NAME].strip()}
         if not data[CONF_NAME]:
             errors[CONF_NAME] = "invalid_name"
-        target = None
         try:
             address = IPv4Address(user_input[CONF_HOST].strip())
             if (
@@ -142,10 +140,7 @@ class PhoneConfigFlow(ConfigFlow, domain=DOMAIN):
                 or address.packed[0] == 0
             ):
                 raise ValueError("Expected a unicast phone address")
-            target = address
-            data[CONF_HOST] = str(target)
-            if self._host_taken(str(target), entry):
-                errors[CONF_HOST] = "already_configured"
+            data[CONF_HOST] = str(address)
         except ValueError:
             errors[CONF_HOST] = "invalid_ipv4"
         if mac := user_input.get(CONF_EXPECTED_MAC, "").strip():
@@ -153,17 +148,6 @@ class PhoneConfigFlow(ConfigFlow, domain=DOMAIN):
                 data[CONF_EXPECTED_MAC] = parse_mac(mac).hex(":")
             except ValueError:
                 errors[CONF_EXPECTED_MAC] = "invalid_mac"
-        if not errors and target is not None:
-            network = await self.hass.async_add_executor_job(LinuxNetwork)
-            try:
-                await network.route(target)
-            except ProbeError as err:
-                field = (
-                    CONF_HOST
-                    if err.issue in (Issue.NOT_ON_LINK, Issue.NOT_ETHERNET)
-                    else "base"
-                )
-                errors[field] = err.issue.value
         return data, errors
 
 

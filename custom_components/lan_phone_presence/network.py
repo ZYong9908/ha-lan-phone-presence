@@ -7,6 +7,7 @@ import shutil
 import socket
 import sys
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from ipaddress import IPv4Address
 from struct import Struct
@@ -24,6 +25,17 @@ _FRAME_LENGTH = _ETHERNET.size + _ARP.size
 _SO_TIMESTAMPNS_NEW = 64
 _TIMESPEC = Struct("=qq")
 _MAC_PATTERN = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+_NEIGHBOR_STATES = {
+    "NONE",
+    "INCOMPLETE",
+    "REACHABLE",
+    "STALE",
+    "DELAY",
+    "PROBE",
+    "FAILED",
+    "NOARP",
+    "PERMANENT",
+}
 
 
 class ProbeError(Exception):
@@ -192,22 +204,77 @@ async def _send_udp(target: IPv4Address, route: Route, port: int) -> int:
         return started_ns
 
 
+def _text_route(output: str) -> list[dict]:
+    line = output.strip().partition("\n")[0]
+    if not line:
+        return []
+    first, _, fields = line.partition(" ")
+    route_type = "unicast" if first[0].isdigit() else first
+    route = dict(re.findall(r"(?<!\S)(dev|via|src|prefsrc)\s+(\S+)", fields))
+    return [{"type": route_type, **route}]
+
+
+def _text_link(output: str) -> list[dict]:
+    links = output.strip()
+    header = re.match(r"\d+:\s+\S+:\s+<([^>]*)>([^\r\n]*)", links)
+    media = re.search(r"(?m)^[ \t]+link/(\S+)(?:[ \t]+(\S+))?", links)
+    if header is None or media is None:
+        return []
+    state = re.search(r"\bstate\s+(\S+)", header[2])
+    return [
+        {
+            "flags": header[1].split(","),
+            "operstate": state[1] if state else None,
+            "link_type": media[1],
+            "address": media[2],
+        }
+    ]
+
+
+def _text_neighbors(output: str) -> list[dict]:
+    rows = []
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        mac = re.search(r"(?<!\S)lladdr\s+(\S+)", line)
+        rows.append(
+            {
+                "dst": fields[0],
+                "lladdr": mac[1] if mac else None,
+                "state": [field for field in fields if field in _NEIGHBOR_STATES],
+            }
+        )
+    return rows
+
+
 class LinuxNetwork:
     """Perform route lookups and probes using the host's Linux networking."""
 
     def __init__(self) -> None:
         self._ip = shutil.which("ip")
         self._ping = shutil.which("ping")
+        self._ip_text = False
 
-    async def _ip_rows(self, issue: Issue, *args: str) -> list[dict]:
+    async def _ip_rows(
+        self, issue: Issue, *args: str, parse_text: Callable[[str], list[dict]]
+    ) -> list[dict]:
         if sys.platform != "linux":
             raise ProbeError(Issue.UNSUPPORTED_PLATFORM)
         if self._ip is None:
             raise ProbeError(Issue.IP_MISSING)
         try:
-            code, stdout, _ = await _run(self._ip, "-j", *args)
+            command_args = args if self._ip_text else ("-j", *args)
+            code, stdout, stderr = await _run(self._ip, *command_args)
+            if not self._ip_text and code:
+                error = stdout + stderr
+                if b"BusyBox " in error and b"Usage: ip " in error:
+                    self._ip_text = True
+                    code, stdout, _ = await _run(self._ip, *args)
             if code:
                 raise ProbeError(issue)
+            if self._ip_text:
+                return parse_text(stdout.decode())
             rows = json.loads(stdout)
         except (OSError, TimeoutError, ValueError) as err:
             raise ProbeError(issue) from err
@@ -218,7 +285,12 @@ class LinuxNetwork:
     async def route(self, target: IPv4Address) -> Route:
         """Resolve the selected interface and reject routed and local targets."""
         rows = await self._ip_rows(
-            Issue.ROUTE_UNAVAILABLE, "-4", "route", "get", str(target)
+            Issue.ROUTE_UNAVAILABLE,
+            "-4",
+            "route",
+            "get",
+            str(target),
+            parse_text=_text_route,
         )
         if not rows:
             raise ProbeError(Issue.ROUTE_UNAVAILABLE)
@@ -234,7 +306,12 @@ class LinuxNetwork:
         if not isinstance(interface, str) or not interface:
             raise ProbeError(Issue.INTERFACE_UNAVAILABLE)
         links = await self._ip_rows(
-            Issue.INTERFACE_UNAVAILABLE, "link", "show", "dev", interface
+            Issue.INTERFACE_UNAVAILABLE,
+            "link",
+            "show",
+            "dev",
+            interface,
+            parse_text=_text_link,
         )
         if not links:
             raise ProbeError(Issue.INTERFACE_UNAVAILABLE)
@@ -266,6 +343,7 @@ class LinuxNetwork:
             str(target),
             "dev",
             route.interface,
+            parse_text=_text_neighbors,
         )
         for row in rows:
             if row.get("dst") != str(target):
@@ -280,12 +358,8 @@ class LinuxNetwork:
                 raise ProbeError(Issue.NEIGHBOR_LOOKUP_FAILED) from err
         return None
 
-    def check_ping(self) -> Issue | None:
-        """Report whether the configured ping executable is available."""
-        return Issue.PING_MISSING if self._ping is None else None
-
     async def ping(self, target: IPv4Address, route: Route) -> bool:
-        """Run one iputils echo request with a one-second reply deadline."""
+        """Run one echo request with a one-second reply deadline."""
         if self._ping is None:
             raise ProbeError(Issue.PING_MISSING)
         try:

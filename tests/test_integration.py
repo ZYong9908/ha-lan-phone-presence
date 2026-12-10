@@ -16,7 +16,6 @@ from homeassistant.helpers import entity_registry as er
 from sqlalchemy import func, select
 
 from custom_components import lan_phone_presence
-from custom_components.lan_phone_presence import config_flow
 from custom_components.lan_phone_presence.const import (
     ATTR_CONFIRMED_AT,
     ATTR_CONFIRMED_STATE,
@@ -61,14 +60,8 @@ ROUTE = Route("test0", IPv4Address("192.0.2.2"), bytes.fromhex("020000000002"))
 
 @pytest.fixture
 def backend(monkeypatch, enable_custom_integrations):
-    async def route(target):
-        if target == IPv4Address("203.0.113.10"):
-            raise ProbeError(Issue.NOT_ON_LINK)
-        return ROUTE
-
     fake = Mock(
-        route=AsyncMock(side_effect=route),
-        check_ping=Mock(return_value=None),
+        route=AsyncMock(return_value=ROUTE),
         check_arp=Mock(return_value=None),
         neighbor=AsyncMock(
             return_value=Neighbor(("REACHABLE",), bytes.fromhex(MAC.replace(":", "")))
@@ -77,7 +70,6 @@ def backend(monkeypatch, enable_custom_integrations):
         arp_probe=AsyncMock(return_value=ArpAttempt(sent=True)),
     )
     monkeypatch.setattr(lan_phone_presence, "LinuxNetwork", lambda: fake)
-    monkeypatch.setattr(config_flow, "LinuxNetwork", lambda: fake)
     return fake
 
 
@@ -98,15 +90,37 @@ async def add_phone(hass, host=FIRST, name="Example Phone", **fields):
         ("256.0.2.1", "", CONF_HOST, "invalid_ipv4"),
         ("224.0.0.1", "", CONF_HOST, "invalid_ipv4"),
         (FIRST, "01:00:00:00:00:00", CONF_EXPECTED_MAC, "invalid_mac"),
-        ("203.0.113.10", "", CONF_HOST, Issue.NOT_ON_LINK),
     ],
 )
-async def test_config_flow_rejects_invalid_or_routed_targets(
+async def test_config_flow_rejects_invalid_addresses(
     hass, backend, host, mac, field, error
 ):
     result = await add_phone(hass, host=host, expected_mac=mac)
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] == {field: error}
+
+
+@pytest.mark.parametrize("issue", [Issue.ROUTE_UNAVAILABLE, Issue.NOT_ON_LINK])
+async def test_route_failure_is_reported_after_saving_phone(hass, backend, issue):
+    allow_route_lookup = asyncio.Event()
+
+    async def unavailable_route(target):
+        await allow_route_lookup.wait()
+        raise ProbeError(issue)
+
+    backend.route.side_effect = unavailable_route
+    try:
+        async with asyncio.timeout(3):
+            result = await add_phone(hass, expected_mac=MAC)
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+    finally:
+        allow_route_lookup.set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entry = result["result"]
+    backend.route.assert_awaited_with(IPv4Address(FIRST))
+    assert hass.states.get(ENTITY).state == "unknown"
+    assert entry.runtime_data.issues == (issue,)
+    backend.ping.assert_not_awaited()
 
 
 async def test_duplicate_and_concurrent_add(hass, backend):

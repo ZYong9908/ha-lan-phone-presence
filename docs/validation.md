@@ -28,15 +28,16 @@ PYTHONPATH="$CORE_SOURCE:$CORE_SOURCE/packages/hassfest" \
   --integration-path "$PROJECT/custom_components/lan_phone_presence"
 ```
 
-| Check | Result for 0.1.0 |
+| Check | Result for 0.1.1 |
 | --- | --- |
-| Pytest with Core 2026.12.0 | 45 passed, with dependency deprecation warnings from HA and backoff. |
-| Pytest with `pytest-homeassistant-custom-component` | 45 passed on Core 2026.10.4. |
+| Pytest with Core 2026.12.0 | 50 passed, with dependency deprecation warnings from HA and backoff. |
+| Pytest with `pytest-homeassistant-custom-component` | 50 passed on Core 2026.10.4. |
 | Ruff lint and format | Passed. |
 | Core 2026.12.0 Hassfest | One integration checked, zero invalid. |
 | HACS file validators | The manifest, category, and brand checks passed using the local files and a mock repository object. |
-| HACS GitHub Action | The workflow runs all checks. Its hosted result is available in GitHub Actions after the initial push. |
-| Core 2026.12.0 smoke test | Config flow, independent arrival confirmation, options form, reconfigure, reload, restoration after restart, and removal passed. |
+| HACS GitHub Action | The workflow runs all checks. See GitHub Actions for hosted results. |
+| Core 2026.12.0 smoke test | Added the phone while the synthetic peer was offline, then confirmed arrival when it came back online. Options, reconfigure, reload, restoration after restart, and removal passed. |
+| BusyBox compatibility | The same smoke test passed using the `ip` and `ping` commands from Alpine Linux 3.24.3 for the integration's probes. |
 | Linux network smoke test | Fresh ICMP, a one-second unanswered echo, UDP payload `70696e67`, ARP replies during UDP and direct-ARP windows, and rejection of an unexpected MAC passed. The synthetic peer only received the UDP datagram. |
 | Physical phones | Lock-screen and deep-sleep behavior remain to be measured. |
 

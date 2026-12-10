@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "添加手机",
-        "description": "请使用与 Home Assistant 位于同一局域网二层网段的固定 IPv4 或 DHCP 保留地址。若填写 MAC，请使用手机在此 Wi-Fi 网络上显示的地址。",
+        "description": "请使用与 Home Assistant 位于同一局域网二层网段的固定 IPv4 或 DHCP 保留地址。手机离线时也可以保存。若填写 MAC，请使用手机在此 Wi-Fi 网络上显示的地址。",
         "data": {
           "name": "手机名称",
           "host": "IPv4 地址",
@@ -24,13 +24,7 @@
       "invalid_name": "请输入手机名称。",
       "invalid_ipv4": "请输入单播 IPv4 地址。",
       "invalid_mac": "请输入单播 MAC 地址，例如 02:00:00:00:00:10。",
-      "already_configured": "该 IPv4 地址已配置。",
-      "unsupported_platform": "此集成需要在 Linux 上运行的 Home Assistant。",
-      "ip_missing": "请在 Home Assistant 的运行环境中安装 iproute2 提供的 ip 命令。",
-      "route_unavailable": "Home Assistant 无法查询此 IPv4 路由。请检查地址、网络连接和 iproute2。",
-      "not_on_link": "请使用同一 IPv4 网段上的地址。跨路由器的 ARP 结果无法确定手机本身在线。",
-      "interface_unavailable": "目标路由的网卡不可用，或没有可用的 IPv4 或以太网地址。",
-      "not_ethernet": "目标路由需要一块支持 ARP 的以太网接口。"
+      "already_configured": "该 IPv4 地址已配置。"
     },
     "abort": {
       "reconfigure_successful": "已更新手机配置。"

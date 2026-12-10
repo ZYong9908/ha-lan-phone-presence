@@ -7,7 +7,7 @@
 ## 运行条件
 
 - 使用在 Linux 上运行的 Home Assistant 2026.12.0 或更高版本。HA 与手机应通过支持 ARP 的网卡直接连接同一 IPv4 二层网段。经路由器转发的 VLAN、隔离的容器网桥和 Wi-Fi 客户端隔离都可能阻断探测。
-- HA 的运行环境需要 iproute2 的 `ip` 命令及其 JSON 输出。启用 ICMP 时还需要 iputils 的 `ping`。集成额外安装的 Python 依赖为零。
+- HA 的运行环境需要 `ip` 命令。启用 ICMP 时还需要 `ping`。集成支持 iproute2 和 iputils，也支持 Home Assistant Container 自带的 BusyBox 命令。集成额外安装的 Python 依赖为零。
 - UDP 和直接 ARP 确认使用 Linux packet socket 及内核接收时间戳。HA 进程需要 `CAP_NET_RAW`。HA Container 可通过 host 网络访问手机所在的本地网段。使用 HA Container 或 HA OS 时，请以 Core 容器的实际命令和权限为准。首版已在独立的 Linux Core 环境验证。
 - 建议在路由器中保留手机的 DHCP 地址。填写可选 MAC 时，请用手机为家中 Wi-Fi 显示的实际地址。手机轮换私有地址后，更新 DHCP 保留、IP 和期望 MAC。一台手机在多个网络使用不同地址时，每个条目独立观察一个地址。
 
@@ -20,6 +20,8 @@
 **手动安装** · 将 `custom_components/lan_phone_presence` 复制到 Home Assistant 配置目录的 `custom_components` 下，然后重启 Home Assistant。
 
 打开**设置 → 设备与服务 → 添加集成 → LAN Phone Presence**，填写手机名称、保留 IPv4 地址和可选的 Wi-Fi MAC。`192.0.2.10` 和 `02:00:00:00:00:10` 是文档示例。每台手机分别添加一次。通过**配置**调整探测参数，通过**重新配置**修改名称、IP 或 MAC。修改后沿用原实体。
+
+手机离线时也可以添加或重新配置。保存后，后台探测会检查到手机地址的路由。路由或网卡问题可在**下载诊断**中查看。
 
 | 选项 | 默认值 |
 | --- | --- |
