@@ -66,7 +66,7 @@ def test_configurable_window_falls_back_and_discards_expired_arrivals():
     assert machine.observe(Sample(55, icmp_reply=True), "f").state == Presence.HOME
 
 
-def test_departure_uses_elapsed_time_and_cached_hits_do_not_extend_it():
+def test_departure_requires_an_active_recheck_after_the_window():
     machine = PresenceDecision(2, 30, 90)
     machine.observe(Sample(0, icmp_reply=True), "a")
     machine.observe(Sample(6, icmp_reply=True), "b")
@@ -78,17 +78,23 @@ def test_departure_uses_elapsed_time_and_cached_hits_do_not_extend_it():
         == Presence.PENDING_AWAY
     )
     assert (
-        machine.observe(Sample(95, no_reply=True, neighbor_after=CACHED), "e").state
+        machine.observe(Sample(96, no_reply=True, neighbor_after=CACHED), "e").state
         == Presence.PENDING_AWAY
     )
+    assert machine.departure_due_at == 96
     # A throttled round cannot finalize a departure.
     assert (
-        machine.observe(Sample(97, neighbor_after=CACHED), "f").state
+        machine.observe(
+            Sample(97, neighbor_after=CACHED, departure_recheck=True), "f"
+        ).state
         == Presence.PENDING_AWAY
     )
-    away = machine.observe(Sample(101, no_reply=True, neighbor_after=CACHED), "g")
+    away = machine.observe(
+        Sample(101, no_reply=True, neighbor_after=CACHED, departure_recheck=True), "g"
+    )
     assert away.state == Presence.AWAY
     assert away.confirmation_evidence == Evidence.NO_REPLY
+    assert machine.departure_due_at is None
 
 
 @pytest.mark.parametrize("start", [Presence.UNKNOWN, Presence.HOME])
@@ -97,26 +103,37 @@ def test_fault_breaks_the_no_reply_window(start):
     if start == Presence.HOME:
         machine.restore(start, "prior", Evidence.ICMP_REPLY, 0)
     machine.observe(Sample(1, no_reply=True), "a")
-    machine.observe(Sample(89, issues=(Issue.ARP_CAPTURE_DENIED,)), "b")
+    machine.observe(
+        Sample(91, issues=(Issue.ARP_CAPTURE_DENIED,), departure_recheck=True), "b"
+    )
+    assert machine.departure_due_at is None
     decision = machine.observe(Sample(105, no_reply=True), "c")
     assert decision.confirmed_state == (
         Presence.HOME if start == Presence.HOME else None
     )
     assert machine.observe(Sample(194, no_reply=True), "d").state != Presence.AWAY
-    assert machine.observe(Sample(195, no_reply=True), "e").state == Presence.AWAY
+    assert (
+        machine.observe(Sample(195, no_reply=True, departure_recheck=True), "e").state
+        == Presence.AWAY
+    )
 
 
 def test_intervening_reply_clears_departure_window_and_stale_samples():
     machine = PresenceDecision(2, 30, 90)
     machine.restore(Presence.HOME, "prior", Evidence.ICMP_REPLY, 250)
     assert machine.decision.state == Presence.PENDING_AWAY
+    restored = machine.confirmed_decision
     assert (
         machine.observe(Sample(315, no_reply=True), "a").state == Presence.PENDING_AWAY
     )
     confirmed = machine.observe(Sample(320, arp_reply=ARP_REPLY), "b")
     assert confirmed.state == Presence.HOME
+    assert confirmed == restored
     assert machine.observe(Sample(319, no_reply=True), "c") is confirmed
     assert (
         machine.observe(Sample(400, no_reply=True), "d").state == Presence.PENDING_AWAY
     )
-    assert machine.observe(Sample(410, no_reply=True), "e").state == Presence.AWAY
+    assert (
+        machine.observe(Sample(410, no_reply=True, departure_recheck=True), "e").state
+        == Presence.AWAY
+    )

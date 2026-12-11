@@ -130,13 +130,12 @@ async def smoke_setup(hass, peer):
     await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.runtime_data.last_sample.no_reply
     await run(*peer_ip, "add", f"{ADDRESS}/24", "dev", "phone-test0")
-    await state_is(hass, "pending_home")
     home = await state_is(hass, "home")
     assert home.attributes["last_confirmation_evidence"] == "icmp_reply"
     flow_id, polling = await shared_polling_options(hass, entry)
     assert polling["home_scan_interval"] == 20
     updated = await hass.config_entries.options.async_configure(
-        flow_id, polling | {"home_scan_interval": 25}
+        flow_id, polling | {"home_scan_interval": 25, "away_window": 10}
     )
     assert updated["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -164,19 +163,30 @@ async def smoke_setup(hass, peer):
 
 
 async def smoke_restore(hass):
-    observation = await state_is(hass, "pending_away")
+    from custom_components.lan_phone_presence.diagnostics import (
+        async_get_config_entry_diagnostics,
+    )
+
+    observation = await state_is(hass, "home")
     assert observation.attributes["last_confirmed_state"] == "home"
-    assert observation.attributes["pending_reason"] == "restored_home"
+    assert "pending_reason" not in observation.attributes
     entries = hass.config_entries.async_entries(DOMAIN)
     assert len(entries) == 1
     assert entries[0].data[CONF_HOST] == NEW_ADDRESS
+    assert entries[0].runtime_data.decision.pending_reason == "restored_home"
     _, polling = await shared_polling_options(hass, entries[0])
     assert polling["home_scan_interval"] == 25
+    assert polling["away_window"] == 10
+    await state_is(hass, "away")
+    report = await async_get_config_entry_diagnostics(hass, entries[0])
+    recheck = report["last_departure_recheck"]
+    assert recheck["direct_arp_sent"] and recheck["valid_no_reply"]
+    assert recheck["preceding_fresh_reply_at"] is None
     await hass.config_entries.async_remove(entries[0].entry_id)
     assert hass.states.get(ENTITY) is None
     assert not hass.config_entries.async_entries(DOMAIN)
     print(
-        f"HA {__version__}: persisted shared options, restoration and removal passed."
+        f"HA {__version__}: persisted shared options, restoration, departure recheck and removal passed."
     )
 
 

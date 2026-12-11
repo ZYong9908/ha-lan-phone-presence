@@ -6,7 +6,7 @@ from ipaddress import IPv4Address
 
 
 class Presence(StrEnum):
-    """States exposed by the observation sensor."""
+    """Confirmed observations and internal confirmation phases."""
 
     UNKNOWN = "unknown"
     HOME = "home"
@@ -101,6 +101,7 @@ class Sample:
     neighbor_after: Neighbor | None = None
     no_reply: bool = False
     issues: tuple[Issue, ...] = ()
+    departure_recheck: bool = False
 
     @property
     def evidence(self) -> Evidence | None:
@@ -126,7 +127,7 @@ class Sample:
 
 @dataclass(frozen=True, slots=True)
 class Decision:
-    """The complete sensor state, excluding per-scan diagnostics."""
+    """A presence decision and the evidence used to confirm it."""
 
     state: Presence = Presence.UNKNOWN
     confirmed_state: Presence | None = None

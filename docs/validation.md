@@ -28,19 +28,19 @@ PYTHONPATH="$CORE_SOURCE:$CORE_SOURCE/packages/hassfest" \
   --integration-path "$PROJECT/custom_components/lan_phone_presence"
 ```
 
-| Check | Result for 0.1.2 |
+| Check | Result for 0.1.3 |
 | --- | --- |
-| Pytest with Core 2026.12.0 | 55 passed, with dependency deprecation warnings from HA and backoff. |
-| Pytest with `pytest-homeassistant-custom-component` | 55 passed on Core 2026.10.4. |
+| Pytest with Core 2026.12.0 | 59 passed, with dependency deprecation warnings from HA and backoff. |
+| Pytest with `pytest-homeassistant-custom-component` | 59 passed on Core 2026.10.4. |
 | Ruff lint and format | Passed. |
 | Core 2026.12.0 Hassfest | One integration checked, zero invalid. |
 | HACS GitHub Action | The workflow runs all checks. See GitHub Actions for hosted results. |
-| Core 2026.12.0 smoke test | Added the phone offline and confirmed arrival after it came online. Shared options persisted after restart. Reconfigure, reload, restoration, and removal passed. |
+| Core 2026.12.0 smoke test | Added the phone offline and confirmed arrival after it came online. Restart restored the confirmed state and shared settings, then an active recheck confirmed departure. Reconfigure, reload, and removal passed. |
 | BusyBox compatibility | Unit tests cover the fallback to text output and route and neighbor parsing. The full network smoke test also passed with the Alpine Linux 3.24.3 probes in 0.1.1. |
 | Linux network smoke test | Fresh ICMP, a one-second unanswered echo, UDP payload `70696e67`, ARP replies during UDP and direct-ARP windows, and rejection of an unexpected MAC passed. The synthetic peer only received the UDP datagram. |
 | Physical phones | Lock-screen and deep-sleep behavior remain to be measured. |
 
-The suite covers shared settings across entries, the 20 s, 5 s, and 3 s polling transitions, and nine phones completing scans while a tenth scan is blocked. It also checks duplicate entries, IPv4 routes, ARP filtering, probe errors, restoration, and Recorder rows.
+The suite covers shared settings, adaptive polling, independent phone scans, IPv4 routes, ARP filtering, and restoration. It checks that pending decisions add no Recorder rows and that a fresh reply, a valid unanswered check, and an error each produce the expected result during departure recheck.
 
 ## Files in this repository
 

@@ -32,7 +32,7 @@ You can save or reconfigure an entry while the phone is offline. The background 
 | Away, unknown, or pending polling | 5 s after each completed scan |
 | First arrival recheck | 3 s after the first fresh result when confirming arrival |
 | Arrival | Two fresh scans within 30 s |
-| Departure | 90 s without fresh evidence, completed by a valid unanswered scan |
+| Departure | 90 s without fresh evidence, followed by an active recheck |
 | Minimum UDP interval | 15 s per phone, doubled while the sensor is `home` |
 | ARP receive window | 1 s per probe, configurable from 0.1 to 1 s |
 
@@ -47,21 +47,19 @@ On upgrade from 0.1.1, the shared defaults take effect for existing phones, incl
 1. A successful ICMP echo reply is fresh evidence. When an expected MAC is set, the current neighbor mapping must also match it for the ICMP result to count.
 2. When ICMP supplies no accepted reply, the scan can send four ASCII bytes, `ping`, to the configured UDP port. This is an arbitrary UDP datagram. The integration listens for Ethernet ARP replies during that window. It verifies the sender IPv4, the optional expected sender MAC, and that the reply is addressed to the local interface. The response it uses is ARP. The UDP socket only sends.
 3. A pending observation can request direct ARP when ICMP and the UDP window provide insufficient evidence. A previously cached neighbor entry is diagnostic context. Only fresh replies update the arrival count or reset the departure timer.
-4. If a working probe receives no valid reply, it can advance the departure timer. A system failure interrupts the unattended interval. While ARP capture is unavailable, neighbor snapshots remain visible in diagnostics, and working ICMP can still confirm presence. For ICMP-only observation, disable both UDP and direct ARP in the options.
+4. A valid unanswered scan starts the departure check. At the end of the window, a new scan rechecks the phone. If ICMP supplies no accepted reply, enabled direct ARP can run immediately. With direct ARP turned off, enabled UDP can run immediately. The sensor confirms departure when the recheck completes with a valid unanswered result. A fresh reply clears the candidate, and a probe failure restarts the timer after the next valid miss. For ICMP-only observation, disable both UDP and direct ARP in the options.
 
 | State | Meaning |
 | --- | --- |
 | `unknown` | No confirmed observation yet. |
-| `pending_home` | Waiting for the remaining fresh scans within the arrival window. |
 | `home` | Observed on the local network. |
-| `pending_away` | Awaiting confirmation after a missed reply or a restart. A fresh reply returns it to `home`. |
-| `away` | The configured window elapsed with valid unanswered probes. |
+| `away` | The departure window elapsed and the active recheck completed without a reply. |
 
-The sensor publishes the last confirmed state, confirmation time and evidence, and the reason for a pending state. Routine polls keep those attributes stable. On a restart the sensor restores its own last confirmed observation. A previous `home` starts at `pending_away` with a fresh departure window. A previous `away` waits for the normal arrival confirmation.
+The sensor reports the last confirmed state, its confirmation time, and the evidence. Pending arrival and departure appear in diagnostics. After a restart, the sensor restores its last confirmed state and starts a new departure window for a previously home phone.
 
 ## Diagnostics and device coverage
 
-From the integration entry, choose **Download diagnostics** to view the selected interface, latest evidence, kernel neighbor states and probe error codes. The diagnostics omit the phone IP and MAC. State and diagnostics live in Home Assistant.
+From the integration entry, choose **Download diagnostics** to view the selected interface, current confirmation phase, latest fresh reply time, and most recent departure recheck. The recheck includes the neighbor states, attempted probes, and any errors. State and diagnostics live in Home Assistant. The diagnostics omit the phone IP and MAC.
 
 - `arp_capture_denied` indicates socket access was denied. Check `CAP_NET_RAW`. `arp_capture_failed` indicates the capture or kernel timestamps are unavailable.
 - `ping_missing`, `ping_failed`, and `ping_timeout` indicate a missing command, a process error, or a timeout of the process itself.

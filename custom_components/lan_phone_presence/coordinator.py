@@ -47,6 +47,8 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
         )
         self.scanner = scanner
         self.last_sample: Sample | None = None
+        self.last_fresh_reply_at: str | None = None
+        self.last_departure_recheck: tuple[str, Sample, str | None] | None = None
         self.issues: tuple[Issue, ...] = ()
         self._scan_interval: int = options[CONF_SCAN_INTERVAL]
         self._home_scan_interval: int = options[CONF_HOME_SCAN_INTERVAL]
@@ -69,6 +71,11 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
             self._async_poll, f"{self.name} refresh interval", cancel_on_shutdown=True
         )
 
+    @property
+    def decision(self) -> Decision:
+        """Return the current decision, including its confirmation phase."""
+        return self._machine.decision
+
     @callback
     def async_restore(
         self,
@@ -82,7 +89,7 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
         self._initialized = True
         if state is not None:
             self._machine.restore(state, confirmed_at, evidence, monotonic())
-            self.async_set_updated_data(self._machine.decision)
+            self.async_set_updated_data(self._machine.confirmed_decision)
 
     @callback
     def async_start_polling(self) -> None:
@@ -132,41 +139,58 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
     def _async_schedule_poll(self) -> None:
         if not self._polling_enabled():
             return
+        now = monotonic()
         if self._arrival_recheck_at is not None:
-            delay = max(0.0, self._arrival_recheck_at - monotonic())
-        elif self._machine.decision.state == Presence.HOME:
+            delay = max(0.0, self._arrival_recheck_at - now)
+        elif self.decision.state == Presence.HOME:
             delay = self._home_scan_interval
         else:
             delay = self._scan_interval
+        departure_due = self._machine.departure_due_at
+        if departure_due is not None and departure_due > now:
+            delay = min(delay, departure_due - now)
         self._cancel_poll = async_call_later(self.hass, delay, self._poll_job)
 
     async def _async_update_data(self) -> Decision:
         if not self._initialized or self._scan_task is not None:
-            return self._machine.decision
+            return self.data
 
         self._async_cancel_poll()
-        if (
-            self._arrival_recheck_at is not None
-            and monotonic() >= self._arrival_recheck_at
-        ):
+        now = monotonic()
+        if self._arrival_recheck_at is not None and now >= self._arrival_recheck_at:
             self._arrival_recheck_at = None
 
         previous_arrival = self._machine.arrival_started_at
+        departure_due = self._machine.departure_due_at
         assert self.config_entry is not None
         self._scan_task = self.config_entry.async_create_background_task(
-            self.hass, self.scanner.scan(self.data.state), "LAN Phone Presence scan"
+            self.hass,
+            self.scanner.scan(
+                self.decision.state,
+                departure_recheck=departure_due is not None and now >= departure_due,
+            ),
+            "LAN Phone Presence scan",
         )
         try:
             sample = await self._scan_task
             self.last_sample = sample
             self._report_issues(sample.issues)
-            decision = self._machine.observe(sample, utcnow().isoformat())
+            observed_at = utcnow().isoformat()
+            if sample.departure_recheck:
+                self.last_departure_recheck = (
+                    observed_at,
+                    sample,
+                    self.last_fresh_reply_at,
+                )
+            if sample.evidence in (Evidence.ICMP_REPLY, Evidence.ARP_REPLY):
+                self.last_fresh_reply_at = observed_at
+            self._machine.observe(sample, observed_at)
             arrival = self._machine.arrival_started_at
             if arrival is None:
                 self._arrival_recheck_at = None
             elif arrival != previous_arrival and self._arrival_recheck_interval:
                 self._arrival_recheck_at = arrival + self._arrival_recheck_interval
-            return decision
+            return self._machine.confirmed_decision
         finally:
             self._scan_task = None
             self._async_schedule_poll()

@@ -73,12 +73,14 @@ class PhoneScanner:
         self.capture_issue = result.issue if result.issue in _CAPTURE_ISSUES else None
         return result
 
-    async def scan(self, state: Presence) -> Sample:
+    async def scan(self, state: Presence, *, departure_recheck: bool = False) -> Sample:
         """Sample ICMP, a rate-limited ARP window, and the neighbor cache."""
         try:
             route = await self._get_route()
         except ProbeError as err:
-            return Sample(self._clock(), issues=(err.issue,))
+            return Sample(
+                self._clock(), issues=(err.issue,), departure_recheck=departure_recheck
+            )
 
         issues: list[Issue] = []
         before = await self._neighbor(route, issues)
@@ -101,20 +103,26 @@ class PhoneScanner:
         udp = ArpAttempt()
         direct = ArpAttempt()
         if not ping_reply:
+            direct_enabled = self._options[CONF_DIRECT_ARP]
             udp_interval = self._options[CONF_UDP_INTERVAL] * (
                 2 if state == Presence.HOME else 1
             )
-            if (
-                self._options[CONF_UDP]
-                and self._clock() - self._last_udp >= udp_interval
+            if self._options[CONF_UDP] and (
+                (departure_recheck and not direct_enabled)
+                or self._clock() - self._last_udp >= udp_interval
             ):
                 self._last_udp = self._clock()
                 udp = await self._arp(route, ArpTrigger.UDP)
             if (
-                self._options[CONF_DIRECT_ARP]
-                and state in (Presence.PENDING_HOME, Presence.PENDING_AWAY)
+                direct_enabled
                 and udp.reply is None
-                and self._clock() - self._last_direct >= DIRECT_ARP_INTERVAL
+                and (
+                    departure_recheck
+                    or (
+                        state in (Presence.PENDING_HOME, Presence.PENDING_AWAY)
+                        and self._clock() - self._last_direct >= DIRECT_ARP_INTERVAL
+                    )
+                )
             ):
                 self._last_direct = self._clock()
                 direct = await self._arp(route, ArpTrigger.DIRECT_ARP)
@@ -136,4 +144,5 @@ class PhoneScanner:
             and (ping_miss or udp.sent or direct.sent)
             and not (ping_reply or udp.reply or direct.reply),
             issues=tuple(dict.fromkeys(issues)),
+            departure_recheck=departure_recheck,
         )

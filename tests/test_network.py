@@ -9,7 +9,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from custom_components.lan_phone_presence import network
-from custom_components.lan_phone_presence.const import DEFAULT_PROBE_OPTIONS
+from custom_components.lan_phone_presence.const import (
+    CONF_DIRECT_ARP,
+    CONF_ICMP,
+    DEFAULT_PROBE_OPTIONS,
+)
 from custom_components.lan_phone_presence.models import (
     ArpAttempt,
     ArpReply,
@@ -211,11 +215,32 @@ async def test_probe_schedule_and_cache_have_distinct_evidence(backend):
     now = 25
     cooled = await scanner.scan(Presence.PENDING_AWAY)
     assert not cooled.udp_sent and not cooled.direct_arp_sent
+    final = await scanner.scan(Presence.PENDING_AWAY, departure_recheck=True)
+    assert final.departure_recheck and final.no_reply
+    assert final.direct_arp_sent and not final.udp_sent
     backend.ping.return_value = True
     now = 61
     direct_ping = await scanner.scan(Presence.HOME)
     assert direct_ping.evidence == Evidence.ICMP_REPLY
     assert not direct_ping.udp_sent and not direct_ping.direct_arp_sent
+
+
+async def test_udp_only_departure_recheck_probes_during_cooldown(backend):
+    now = 0
+    scanner = PhoneScanner(
+        backend,
+        TARGET,
+        PHONE_MAC,
+        DEFAULT_PROBE_OPTIONS | {CONF_ICMP: False, CONF_DIRECT_ARP: False},
+        lambda: now,
+    )
+    assert (await scanner.scan(Presence.HOME)).udp_sent
+    now = 5
+    assert not (await scanner.scan(Presence.PENDING_AWAY)).no_reply
+    final = await scanner.scan(Presence.PENDING_AWAY, departure_recheck=True)
+    assert final.udp_sent and final.no_reply
+    assert not final.direct_arp_sent
+    backend.ping.assert_not_awaited()
 
 
 async def test_mac_conflict_and_capability_failure_cannot_confirm(backend):

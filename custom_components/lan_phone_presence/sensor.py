@@ -13,7 +13,6 @@ from .const import (
     ATTR_CONFIRMATION_EVIDENCE,
     ATTR_CONFIRMED_AT,
     ATTR_CONFIRMED_STATE,
-    ATTR_PENDING_REASON,
     DOMAIN,
 )
 from .coordinator import PresenceCoordinator
@@ -32,12 +31,12 @@ async def async_setup_entry(
 class PhonePresenceSensor(
     CoordinatorEntity[PresenceCoordinator], RestoreEntity, SensorEntity
 ):
-    """Publish changes to the confirmed or pending observation."""
+    """Publish confirmed observations."""
 
     _attr_has_entity_name = True
     _attr_translation_key = "presence_observation"
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = [state.value for state in Presence]
+    _attr_options = [Presence.UNKNOWN.value, Presence.HOME.value, Presence.AWAY.value]
 
     def __init__(self, entry: PresenceEntry) -> None:
         super().__init__(entry.runtime_data)
@@ -83,7 +82,6 @@ class PhonePresenceSensor(
                 (ATTR_CONFIRMED_STATE, data.confirmed_state),
                 (ATTR_CONFIRMED_AT, data.confirmed_at),
                 (ATTR_CONFIRMATION_EVIDENCE, data.confirmation_evidence),
-                (ATTR_PENDING_REASON, data.pending_reason),
             )
             if value is not None
         }

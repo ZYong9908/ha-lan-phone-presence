@@ -32,6 +32,25 @@ class PresenceDecision:
         """Return the monotonic time of the first reply in the current window."""
         return self._arrivals[0] if self._arrivals else None
 
+    @property
+    def departure_due_at(self) -> float | None:
+        """Return the deadline for actively rechecking a suspected departure."""
+        if self._absence_since is None:
+            return None
+        return self._absence_since + self._away_window
+
+    @property
+    def confirmed_decision(self) -> Decision:
+        """Return the confirmed observation published by the sensor."""
+        decision = self.decision
+        if decision.pending_reason is None:
+            return decision
+        return replace(
+            decision,
+            state=decision.confirmed_state or Presence.UNKNOWN,
+            pending_reason=None,
+        )
+
     def restore(
         self,
         state: Presence,
@@ -68,7 +87,7 @@ class PresenceDecision:
                     pending_reason=None,
                 )
             if sample.no_reply and self.decision.state != Presence.PENDING_HOME:
-                self._observe_miss(now, observed_at, evidence)
+                self._observe_miss(sample, observed_at, evidence)
         return self.decision
 
     def _observe_reply(self, now: float, when: str, evidence: Evidence) -> None:
@@ -76,7 +95,9 @@ class PresenceDecision:
         self._absence_since = None
         if self.decision.confirmed_state == Presence.HOME:
             if self.decision.state == Presence.PENDING_AWAY:
-                self.decision = Decision(Presence.HOME, Presence.HOME, when, evidence)
+                self.decision = replace(
+                    self.decision, state=Presence.HOME, pending_reason=None
+                )
             return
 
         if self._arrivals and now - self._arrivals[0] > self._home_window:
@@ -89,14 +110,20 @@ class PresenceDecision:
         else:
             self._pending(Presence.PENDING_HOME, "awaiting_fresh_reply")
 
-    def _observe_miss(self, now: float, when: str, evidence: Evidence | None) -> None:
+    def _observe_miss(
+        self, sample: Sample, when: str, evidence: Evidence | None
+    ) -> None:
         if self.decision.confirmed_state == Presence.AWAY:
             return
         if self._absence_since is None:
             self._absence_since = (
-                self._last_fresh if self._last_fresh is not None else now
+                self._last_fresh if self._last_fresh is not None else sample.monotonic
             )
-        if now - self._absence_since >= self._away_window:
+        if (
+            sample.departure_recheck
+            and sample.monotonic >= self._absence_since + self._away_window
+        ):
+            self._absence_since = None
             self.decision = Decision(
                 Presence.AWAY, Presence.AWAY, when, Evidence.NO_REPLY
             )
