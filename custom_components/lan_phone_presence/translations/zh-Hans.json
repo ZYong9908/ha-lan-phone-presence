@@ -33,17 +33,32 @@
   "options": {
     "step": {
       "init": {
+        "title": "在离家观察选项",
+        "menu_options": {
+          "polling": "全局轮询与确认",
+          "probe": "当前手机的探测方式"
+        }
+      },
+      "polling": {
+        "title": "全局轮询与确认",
+        "description": "这些规则对所有手机生效。每台手机在自己的探测结束后等待下一轮。首次获得新鲜到家证据后会提前复查一次，复查间隔设为 0 时使用常规间隔。",
+        "data": {
+          "scan_interval": "离家、未知或待确认时的轮询间隔（秒）",
+          "home_scan_interval": "在家轮询间隔（秒）",
+          "arrival_recheck_interval": "首次到家复查间隔（秒，0 为关闭）",
+          "home_hits": "确认到家所需的新鲜证据轮数",
+          "home_window": "到家确认窗（秒）",
+          "away_window": "离家确认窗（秒）"
+        }
+      },
+      "probe": {
         "title": "在离家探测选项",
-        "description": "上一轮扫描结束后按所设间隔发起下一轮。在家时 UDP 最短间隔加倍。待确认时直接 ARP 复核间隔至少为 30 秒。单次 ARP 最多等待 1 秒。当前诊断代码为 {probe_issues}。",
+        "description": "在家时 UDP 最短间隔加倍。待确认时直接 ARP 复核至少间隔 30 秒。当前诊断代码为 {probe_issues}。",
         "data": {
           "icmp_enabled": "启用 ICMP Ping",
           "udp_enabled": "启用 UDP 探测",
           "direct_arp_enabled": "启用待确认时的直接 ARP 复核",
           "udp_port": "UDP 目标端口",
-          "scan_interval": "轮询间隔（秒）",
-          "home_hits": "确认到家所需的新鲜证据轮数",
-          "home_window": "到家确认窗（秒）",
-          "away_window": "离家确认窗（秒）",
           "udp_interval": "每台手机的 UDP 最短发送间隔（秒）",
           "arp_wait": "单次探测的 ARP 等待时间（秒）"
         }
@@ -51,7 +66,8 @@
     },
     "error": {
       "no_initial_probe": "请至少启用 ICMP 或 UDP 中的一种，以开始观察。",
-      "home_window_too_short": "请延长到家确认窗，为所需轮数之间的轮询留出时间。"
+      "arrival_recheck_too_long": "请设置小于离家轮询间隔的值，或填写 0。",
+      "home_window_too_short": "请延长到家确认窗，为所需的每轮探测和轮询间隔留出时间。"
     }
   },
   "entity": {

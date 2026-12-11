@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from custom_components.lan_phone_presence import network
-from custom_components.lan_phone_presence.const import DEFAULT_OPTIONS
+from custom_components.lan_phone_presence.const import DEFAULT_PROBE_OPTIONS
 from custom_components.lan_phone_presence.models import (
     ArpAttempt,
     ArpReply,
@@ -197,7 +197,9 @@ def backend():
 
 async def test_probe_schedule_and_cache_have_distinct_evidence(backend):
     now = 0
-    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_OPTIONS, lambda: now)
+    scanner = PhoneScanner(
+        backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS, lambda: now
+    )
     first = await scanner.scan(Presence.HOME)
     assert first.udp_sent and not first.direct_arp_sent
     assert first.no_reply and first.evidence == Evidence.NEIGHBOR_CACHE
@@ -223,7 +225,7 @@ async def test_mac_conflict_and_capability_failure_cannot_confirm(backend):
     backend.arp_probe.return_value = ArpAttempt(
         sent=True, issue=Issue.ARP_CAPTURE_DENIED
     )
-    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_OPTIONS)
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS)
     sample = await scanner.scan(Presence.UNKNOWN)
     assert sample.udp_sent
     assert sample.evidence == Evidence.PROBE_ERROR
@@ -233,7 +235,7 @@ async def test_mac_conflict_and_capability_failure_cannot_confirm(backend):
 
 async def test_missing_ping_is_a_probe_error(backend):
     backend.ping.side_effect = network.ProbeError(Issue.PING_MISSING)
-    sample = await PhoneScanner(backend, TARGET, None, DEFAULT_OPTIONS).scan(
+    sample = await PhoneScanner(backend, TARGET, None, DEFAULT_PROBE_OPTIONS).scan(
         Presence.UNKNOWN
     )
     assert sample.evidence == Evidence.PROBE_ERROR

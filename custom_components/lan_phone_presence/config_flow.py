@@ -16,20 +16,23 @@ from homeassistant.core import callback
 
 from .const import (
     CONF_ARP_WAIT,
+    CONF_ARRIVAL_RECHECK_INTERVAL,
     CONF_AWAY_WINDOW,
     CONF_DIRECT_ARP,
     CONF_EXPECTED_MAC,
     CONF_HOME_HITS,
+    CONF_HOME_SCAN_INTERVAL,
     CONF_HOME_WINDOW,
     CONF_ICMP,
     CONF_SCAN_INTERVAL,
     CONF_UDP,
     CONF_UDP_INTERVAL,
     CONF_UDP_PORT,
-    DEFAULT_OPTIONS,
+    DEFAULT_PROBE_OPTIONS,
     DOMAIN,
 )
 from .network import parse_mac
+from .polling import async_get_polling_settings
 
 _DEVICE_SCHEMA = vol.Schema(
     {
@@ -39,17 +42,22 @@ _DEVICE_SCHEMA = vol.Schema(
     }
 )
 
-_OPTION_FIELDS = {
+_PROBE_FIELDS = {
     CONF_ICMP: bool,
     CONF_UDP: bool,
     CONF_DIRECT_ARP: bool,
     CONF_UDP_PORT: vol.All(int, vol.Range(min=1, max=65535)),
+    CONF_UDP_INTERVAL: vol.All(int, vol.Range(min=5, max=3600)),
+    CONF_ARP_WAIT: vol.All(vol.Coerce(float), vol.Range(min=0.1, max=1.0)),
+}
+
+_POLLING_FIELDS = {
     CONF_SCAN_INTERVAL: vol.All(int, vol.Range(min=5, max=300)),
+    CONF_HOME_SCAN_INTERVAL: vol.All(int, vol.Range(min=5, max=300)),
+    CONF_ARRIVAL_RECHECK_INTERVAL: vol.All(int, vol.Range(min=0, max=299)),
     CONF_HOME_HITS: vol.All(int, vol.Range(min=2, max=10)),
     CONF_HOME_WINDOW: vol.All(int, vol.Range(min=10, max=3600)),
     CONF_AWAY_WINDOW: vol.All(int, vol.Range(min=10, max=3600)),
-    CONF_UDP_INTERVAL: vol.All(int, vol.Range(min=5, max=3600)),
-    CONF_ARP_WAIT: vol.All(vol.Coerce(float), vol.Range(min=0.1, max=1.0)),
 }
 
 
@@ -157,30 +165,63 @@ class PhoneOptionsFlow(OptionsFlowWithReload):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Show and validate the current probe settings."""
+        """Open shared timing settings or this phone's probe settings."""
+        return self.async_show_menu(step_id="init", menu_options=["polling", "probe"])
+
+    async def async_step_polling(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Edit polling and confirmation timing for every phone."""
+        polling = await async_get_polling_settings(self.hass)
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            interval = user_input[CONF_SCAN_INTERVAL]
+            recheck = user_input[CONF_ARRIVAL_RECHECK_INTERVAL]
+            if recheck >= interval:
+                errors[CONF_ARRIVAL_RECHECK_INTERVAL] = "arrival_recheck_too_long"
+            minimum_span = (recheck or interval) + (
+                user_input[CONF_HOME_HITS] - 2
+            ) * interval
+            if user_input[CONF_HOME_WINDOW] <= minimum_span:
+                errors[CONF_HOME_WINDOW] = "home_window_too_short"
+            if not errors:
+                await polling.async_update(self.hass, user_input)
+                return self.async_create_entry(title="", data=None)
+
+        values = polling.values | (user_input or {})
+        return self.async_show_form(
+            step_id="polling",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(key, default=values[key]): validator
+                    for key, validator in _POLLING_FIELDS.items()
+                }
+            ),
+            errors=errors,
+        )
+
+    async def async_step_probe(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the probe methods for just this phone."""
         errors: dict[str, str] = {}
         if user_input is not None:
             if not (user_input[CONF_ICMP] or user_input[CONF_UDP]):
                 errors["base"] = "no_initial_probe"
-            if (
-                user_input[CONF_HOME_WINDOW]
-                <= (user_input[CONF_HOME_HITS] - 1) * user_input[CONF_SCAN_INTERVAL]
-            ):
-                errors[CONF_HOME_WINDOW] = "home_window_too_short"
             if not errors:
-                return self.async_create_entry(title="", data=user_input)
+                return self.async_create_entry(
+                    title="", data=self.config_entry.options | user_input
+                )
 
         coordinator = getattr(self.config_entry, "runtime_data", None)
         issues = ", ".join(coordinator.issues) if coordinator else ""
-        values = DEFAULT_OPTIONS | self.config_entry.options
-        if user_input is not None:
-            values.update(user_input)
+        values = DEFAULT_PROBE_OPTIONS | self.config_entry.options | (user_input or {})
         return self.async_show_form(
-            step_id="init",
+            step_id="probe",
             data_schema=vol.Schema(
                 {
                     vol.Required(key, default=values[key]): validator
-                    for key, validator in _OPTION_FIELDS.items()
+                    for key, validator in _PROBE_FIELDS.items()
                 }
             ),
             description_placeholders={"probe_issues": issues or "—"},

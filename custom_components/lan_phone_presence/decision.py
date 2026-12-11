@@ -9,15 +9,28 @@ from .models import Decision, Evidence, Presence, Sample
 class PresenceDecision:
     """Convert independent samples into a stable, restorable observation."""
 
-    def __init__(self, home_hits: int, home_window: int, away_window: int) -> None:
+    def __init__(
+        self,
+        home_hits: int,
+        home_window: int,
+        away_window: int,
+        *,
+        home_sample_interval: int = MIN_HOME_SAMPLE_INTERVAL,
+    ) -> None:
         self.decision = Decision()
         self._home_hits = home_hits
         self._home_window = home_window
         self._away_window = away_window
+        self._home_sample_interval = home_sample_interval
         self._arrivals: list[float] = []
         self._absence_since: float | None = None
         self._last_fresh: float | None = None
         self._last_sample = float("-inf")
+
+    @property
+    def arrival_started_at(self) -> float | None:
+        """Return the monotonic time of the first reply in the current window."""
+        return self._arrivals[0] if self._arrivals else None
 
     def restore(
         self,
@@ -68,7 +81,7 @@ class PresenceDecision:
 
         if self._arrivals and now - self._arrivals[0] > self._home_window:
             self._arrivals.clear()
-        if not self._arrivals or now - self._arrivals[-1] >= MIN_HOME_SAMPLE_INTERVAL:
+        if not self._arrivals or now - self._arrivals[-1] >= self._home_sample_interval:
             self._arrivals.append(now)
         if len(self._arrivals) >= self._home_hits:
             self._arrivals.clear()

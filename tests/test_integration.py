@@ -1,6 +1,7 @@
 """Test Home Assistant flows, entity lifecycle, and Recorder behavior."""
 
 import asyncio
+from functools import partial
 from importlib.util import find_spec
 from ipaddress import IPv4Address
 from time import monotonic
@@ -13,17 +14,24 @@ from homeassistant.const import CONF_HOST, CONF_NAME
 from homeassistant.core import State
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
+from homeassistant.util.dt import utcnow
 from sqlalchemy import func, select
 
 from custom_components import lan_phone_presence
+from custom_components.lan_phone_presence import coordinator as presence_coordinator
 from custom_components.lan_phone_presence.const import (
     ATTR_CONFIRMED_AT,
     ATTR_CONFIRMED_STATE,
+    CONF_ARRIVAL_RECHECK_INTERVAL,
     CONF_EXPECTED_MAC,
+    CONF_HOME_HITS,
+    CONF_HOME_SCAN_INTERVAL,
     CONF_HOME_WINDOW,
     CONF_ICMP,
+    CONF_SCAN_INTERVAL,
     CONF_UDP,
-    DEFAULT_OPTIONS,
+    DEFAULT_POLLING_OPTIONS,
+    DEFAULT_PROBE_OPTIONS,
     DOMAIN,
 )
 from custom_components.lan_phone_presence.diagnostics import (
@@ -36,6 +44,7 @@ from custom_components.lan_phone_presence.models import (
     Route,
 )
 from custom_components.lan_phone_presence.network import ProbeError
+from custom_components.lan_phone_presence.polling import async_get_polling_settings
 
 if find_spec("pytest_homeassistant"):
     from pytest_homeassistant.common import MockConfigEntry, mock_restore_cache
@@ -73,6 +82,27 @@ def backend(monkeypatch, enable_custom_integrations):
     return fake
 
 
+@pytest.fixture
+def poll_clock(monkeypatch):
+    """Control both the scan clock and the pending poll without wall-clock waits."""
+    clock = Mock(return_value=1000.0)
+    timers = []
+
+    def schedule(_hass, delay, job):
+        cancel = Mock()
+        timers.append((delay, job, cancel))
+        return cancel
+
+    monkeypatch.setattr(presence_coordinator, "monotonic", clock)
+    monkeypatch.setattr(presence_coordinator, "async_call_later", schedule)
+    monkeypatch.setattr(
+        lan_phone_presence,
+        "PhoneScanner",
+        partial(lan_phone_presence.PhoneScanner, clock=clock),
+    )
+    return clock, timers
+
+
 async def add_phone(hass, host=FIRST, name="Example Phone", **fields):
     form = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
@@ -81,6 +111,16 @@ async def add_phone(hass, host=FIRST, name="Example Phone", **fields):
     return await hass.config_entries.flow.async_configure(
         form["flow_id"], {CONF_NAME: name, CONF_HOST: host, **fields}
     )
+
+
+async def open_options(hass, entry, section):
+    menu = await hass.config_entries.options.async_init(entry.entry_id)
+    assert menu["type"] == FlowResultType.MENU
+    form = await hass.config_entries.options.async_configure(
+        menu["flow_id"], {"next_step_id": section}
+    )
+    assert form["type"] == FlowResultType.FORM
+    return form
 
 
 @pytest.mark.parametrize(
@@ -168,18 +208,17 @@ async def test_reconfigure_keeps_entity_and_duplicate_check(hass, backend):
     backend.route.assert_any_await(IPv4Address("192.0.2.30"))
 
 
-async def test_options_validation_and_reload(hass, backend):
+async def test_probe_options_validation_and_reload(hass, backend):
     entry = (await add_phone(hass))["result"]
     await hass.async_block_till_done(wait_background_tasks=True)
     previous = entry.runtime_data
-    form = await hass.config_entries.options.async_init(entry.entry_id)
-    assert form["type"] == FlowResultType.FORM
-    disabled = DEFAULT_OPTIONS | {CONF_ICMP: False, CONF_UDP: False}
+    form = await open_options(hass, entry, "probe")
+    disabled = DEFAULT_PROBE_OPTIONS | {CONF_ICMP: False, CONF_UDP: False}
     invalid = await hass.config_entries.options.async_configure(
         form["flow_id"], disabled
     )
     assert invalid["errors"] == {"base": "no_initial_probe"}
-    valid = DEFAULT_OPTIONS | {CONF_HOME_WINDOW: 50}
+    valid = DEFAULT_PROBE_OPTIONS | {CONF_UDP: False}
     result = await hass.config_entries.options.async_configure(form["flow_id"], valid)
     assert result["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -187,9 +226,136 @@ async def test_options_validation_and_reload(hass, backend):
     assert entry.runtime_data is not previous
 
 
-async def test_unload_cancels_only_its_phone_and_coalesces_refreshes(hass, backend):
+async def test_shared_polling_validates_saves_and_reloads_all_phones(
+    hass, backend, poll_clock
+):
+    _, timers = poll_clock
     first = (await add_phone(hass))["result"]
     second = (await add_phone(hass, host=SECOND, name="Second Phone"))["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+    previous = (first.runtime_data, second.runtime_data)
+    form = await open_options(hass, first, "polling")
+    invalid_recheck = DEFAULT_POLLING_OPTIONS | {CONF_ARRIVAL_RECHECK_INTERVAL: 5}
+    invalid = await hass.config_entries.options.async_configure(
+        form["flow_id"], invalid_recheck
+    )
+    assert invalid["errors"] == {
+        CONF_ARRIVAL_RECHECK_INTERVAL: "arrival_recheck_too_long"
+    }
+    short_window = DEFAULT_POLLING_OPTIONS | {
+        CONF_HOME_HITS: 3,
+        CONF_SCAN_INTERVAL: 8,
+        CONF_HOME_WINDOW: 11,
+    }
+    invalid = await hass.config_entries.options.async_configure(
+        form["flow_id"], short_window
+    )
+    assert invalid["errors"] == {CONF_HOME_WINDOW: "home_window_too_short"}
+    valid = short_window | {CONF_HOME_WINDOW: 12, CONF_HOME_SCAN_INTERVAL: 24}
+    result = await hass.config_entries.options.async_configure(form["flow_id"], valid)
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    for entry, old_coordinator in zip((first, second), previous, strict=True):
+        assert entry.runtime_data is not old_coordinator
+        assert not entry.options
+    assert [delay for delay, _, _ in timers[-2:]] == [8, 8]
+    assert await (await async_get_polling_settings(hass)).store.async_load() == valid
+    form = await open_options(hass, second, "polling")
+    assert {
+        field.schema: field.default() for field in form["data_schema"].schema
+    } == valid
+
+
+@pytest.mark.parametrize("early_recheck_replies", [True, False])
+async def test_adaptive_polling_from_arrival_to_departure(
+    hass, backend, poll_clock, early_recheck_replies
+):
+    clock, timers = poll_clock
+    entry = (await add_phone(hass))["result"]
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    async def advance(delay, reply, state, next_delay):
+        scheduled_delay, job, _ = timers[-1]
+        assert scheduled_delay == delay
+        clock.return_value += delay
+        backend.ping.return_value = reply
+        job.target(utcnow())
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(ENTITY).state == state
+        assert timers[-1][0] == next_delay
+
+    assert hass.states.get(ENTITY).state == "unknown"
+    await advance(5, True, "pending_home", 3)
+    _, _, cancel = timers[-1]
+    clock.return_value += 1
+    await entry.runtime_data.async_refresh()
+    cancel.assert_called_once()
+    assert hass.states.get(ENTITY).state == "pending_home"
+
+    if early_recheck_replies:
+        await advance(2, True, "home", 20)
+    else:
+        await advance(2, False, "pending_home", 5)
+        await advance(5, True, "home", 20)
+    await advance(20, False, "pending_away", 5)
+    await advance(5, True, "home", 20)
+    _, _, cancel = timers[-1]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    cancel.assert_called_once()
+
+
+async def test_legacy_polling_options_adopt_the_shared_defaults(
+    hass, backend, poll_clock
+):
+    _, timers = poll_clock
+    backend.ping.return_value = True
+    mock_restore_cache(hass, [State(ENTITY, "home", {ATTR_CONFIRMED_AT: "prior"})])
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Example Phone",
+        data={CONF_HOST: FIRST, CONF_NAME: "Example Phone"},
+        options={CONF_SCAN_INTERVAL: 12},
+        unique_id="synthetic-phone",
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get(ENTITY).state == "home"
+    assert timers[-1][0] == 20
+    assert er.async_get(hass).async_get(ENTITY).unique_id == "synthetic-phone"
+    form = await open_options(hass, entry, "polling")
+    assert {
+        field.schema: field.default() for field in form["data_schema"].schema
+    } == DEFAULT_POLLING_OPTIONS
+
+
+async def test_polling_preference_prevents_automatic_recheck(hass, backend, poll_clock):
+    _, timers = poll_clock
+    backend.ping.return_value = True
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Example Phone",
+        data={CONF_HOST: FIRST, CONF_NAME: "Example Phone"},
+        unique_id="synthetic-phone",
+        pref_disable_polling=True,
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get(ENTITY).state == "pending_home"
+    assert backend.ping.await_count == 1
+    assert not timers
+
+
+async def test_unload_cancels_only_its_phone_and_coalesces_refreshes(hass, backend):
+    first = (await add_phone(hass))["result"]
+    others = await asyncio.gather(
+        *(
+            add_phone(hass, host=f"192.0.2.{index}", name=f"Phone {index}")
+            for index in range(20, 29)
+        )
+    )
     await hass.async_block_till_done(wait_background_tasks=True)
     started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -211,13 +377,20 @@ async def test_unload_cancels_only_its_phone_and_coalesces_refreshes(hass, backe
     concurrent = asyncio.create_task(coordinator.async_refresh())
     await asyncio.sleep(0)
     assert backend.ping.await_count == 1
+    async with asyncio.timeout(3):
+        await asyncio.gather(
+            *(result["result"].runtime_data.async_refresh() for result in others)
+        )
+    assert backend.ping.await_count == 10
+    assert not in_flight.done()
+    assert all(
+        result["result"].runtime_data.data.state == "pending_home" for result in others
+    )
     await hass.config_entries.async_remove(first.entry_id)
     await asyncio.gather(in_flight, concurrent, return_exceptions=True)
     assert cancelled.is_set()
-    await second.runtime_data.async_refresh()
     assert (
-        hass.states.get("sensor.second_phone_presence_observation").state
-        == "pending_home"
+        hass.states.get("sensor.phone_20_presence_observation").state == "pending_home"
     )
     assert hass.states.get(ENTITY) is None
 

@@ -41,7 +41,6 @@ class PhonePresenceSensor(
 
     def __init__(self, entry: PresenceEntry) -> None:
         super().__init__(entry.runtime_data)
-        self._entry = entry
         unique_id = entry.unique_id or entry.entry_id
         self._attr_unique_id = unique_id
         self._attr_device_info = DeviceInfo(
@@ -66,11 +65,8 @@ class PhonePresenceSensor(
                 )
         self.coordinator.async_restore(None, None, None)
         await super().async_added_to_hass()
-        self._entry.async_create_background_task(
-            self.hass,
-            self.coordinator.async_refresh(),
-            "LAN Phone Presence initial refresh",
-        )
+        self.async_on_remove(self.coordinator.async_stop_polling)
+        self.coordinator.async_start_polling()
 
     @property
     def native_value(self) -> str:

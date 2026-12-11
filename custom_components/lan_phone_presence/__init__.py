@@ -6,9 +6,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, Platform
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_EXPECTED_MAC, DEFAULT_OPTIONS
+from .const import CONF_EXPECTED_MAC, DEFAULT_PROBE_OPTIONS
 from .coordinator import PresenceCoordinator
 from .network import LinuxNetwork, parse_mac
+from .polling import async_get_polling_settings
 from .scanner import PhoneScanner
 
 type PresenceEntry = ConfigEntry[PresenceCoordinator]
@@ -18,16 +19,16 @@ PLATFORMS = [Platform.SENSOR]
 
 async def async_setup_entry(hass: HomeAssistant, entry: PresenceEntry) -> bool:
     """Set up one coordinator for the configured phone."""
-    options = DEFAULT_OPTIONS | entry.options
+    polling = await async_get_polling_settings(hass)
     network = await hass.async_add_executor_job(LinuxNetwork)
     mac = entry.data.get(CONF_EXPECTED_MAC)
     scanner = PhoneScanner(
         network,
         IPv4Address(entry.data[CONF_HOST]),
         parse_mac(mac) if mac else None,
-        options,
+        DEFAULT_PROBE_OPTIONS | entry.options,
     )
-    entry.runtime_data = PresenceCoordinator(hass, entry, scanner, options)
+    entry.runtime_data = PresenceCoordinator(hass, entry, scanner, polling.values)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

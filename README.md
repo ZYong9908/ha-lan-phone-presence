@@ -28,11 +28,19 @@ You can save or reconfigure an entry while the phone is offline. The background 
 | ICMP | Enabled, one ping with a 1 s reply deadline |
 | UDP | Enabled, port 5353 |
 | Direct ARP confirmation | Enabled in pending states, at least 30 s apart |
-| Polling | Wait 5 s after the previous scan finishes |
-| Arrival | Two fresh scans at least 5 s apart within 30 s |
+| Home polling | 20 s after each completed scan while home |
+| Away, unknown, or pending polling | 5 s after each completed scan |
+| First arrival recheck | 3 s after the first fresh result when confirming arrival |
+| Arrival | Two fresh scans within 30 s |
 | Departure | 90 s without fresh evidence, completed by a valid unanswered scan |
 | Minimum UDP interval | 15 s per phone, doubled while the sensor is `home` |
 | ARP receive window | 1 s per probe, configurable from 0.1 to 1 s |
+
+Open **Configure** for any phone and choose **Shared polling and confirmation** to set the intervals and confirmation thresholds for all phones. Saving reloads the active phone entries so they use the new settings. Each phone schedules and completes its own scans. Choose **This phone's probes** to adjust ICMP, UDP or ARP for an individual phone.
+
+The first arrival recheck runs once per confirmation window. Further scans use the away or pending interval until arrival is confirmed. Set the recheck delay to 0 to use the regular interval throughout.
+
+On upgrade from 0.1.1, the shared defaults take effect for existing phones, including phones with customized timing. Enter any timing you want to use for all phones under **Shared polling and confirmation**.
 
 ## How the observation works
 

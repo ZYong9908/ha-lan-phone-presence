@@ -28,26 +28,25 @@ PYTHONPATH="$CORE_SOURCE:$CORE_SOURCE/packages/hassfest" \
   --integration-path "$PROJECT/custom_components/lan_phone_presence"
 ```
 
-| Check | Result for 0.1.1 |
+| Check | Result for 0.1.2 |
 | --- | --- |
-| Pytest with Core 2026.12.0 | 50 passed, with dependency deprecation warnings from HA and backoff. |
-| Pytest with `pytest-homeassistant-custom-component` | 50 passed on Core 2026.10.4. |
+| Pytest with Core 2026.12.0 | 55 passed, with dependency deprecation warnings from HA and backoff. |
+| Pytest with `pytest-homeassistant-custom-component` | 55 passed on Core 2026.10.4. |
 | Ruff lint and format | Passed. |
 | Core 2026.12.0 Hassfest | One integration checked, zero invalid. |
-| HACS file validators | The manifest, category, and brand checks passed using the local files and a mock repository object. |
 | HACS GitHub Action | The workflow runs all checks. See GitHub Actions for hosted results. |
-| Core 2026.12.0 smoke test | Added the phone while the synthetic peer was offline, then confirmed arrival when it came back online. Options, reconfigure, reload, restoration after restart, and removal passed. |
-| BusyBox compatibility | The same smoke test passed using the `ip` and `ping` commands from Alpine Linux 3.24.3 for the integration's probes. |
+| Core 2026.12.0 smoke test | Added the phone offline and confirmed arrival after it came online. Shared options persisted after restart. Reconfigure, reload, restoration, and removal passed. |
+| BusyBox compatibility | Unit tests cover the fallback to text output and route and neighbor parsing. The full network smoke test also passed with the Alpine Linux 3.24.3 probes in 0.1.1. |
 | Linux network smoke test | Fresh ICMP, a one-second unanswered echo, UDP payload `70696e67`, ARP replies during UDP and direct-ARP windows, and rejection of an unexpected MAC passed. The synthetic peer only received the UDP datagram. |
 | Physical phones | Lock-screen and deep-sleep behavior remain to be measured. |
 
-The unit and integration suite covers duplicate and simultaneous config entries, direct IPv4 routes, ARP filtering, executable and capability errors, monotonic timing, per-device cancellation, restoration, and actual Recorder row counts.
+The suite covers shared settings across entries, the 20 s, 5 s, and 3 s polling transitions, and nine phones completing scans while a tenth scan is blocked. It also checks duplicate entries, IPv4 routes, ARP filtering, probe errors, restoration, and Recorder rows.
 
 ## Files in this repository
 
 | Area | Files |
 | --- | --- |
-| Integration | `__init__.py`, `config_flow.py`, `const.py`, `coordinator.py`, `decision.py`, `diagnostics.py`, `models.py`, `network.py`, `scanner.py`, and `sensor.py` under `custom_components/lan_phone_presence` |
+| Integration | `__init__.py`, `config_flow.py`, `const.py`, `coordinator.py`, `decision.py`, `diagnostics.py`, `models.py`, `network.py`, `polling.py`, `scanner.py`, and `sensor.py` under `custom_components/lan_phone_presence` |
 | Integration metadata and UI text | `manifest.json`, `strings.json`, `translations/en.json`, `translations/zh-Hans.json`, and `brand/icon.png` under the integration directory |
 | Tests | `test_decision.py`, `test_network.py`, `test_integration.py`, `smoke_linux.py`, and `smoke_linux.sh` under `tests` |
 | GitHub validation | `hassfest.yaml`, `hacs.yaml`, and `tests.yaml` under `.github/workflows` |

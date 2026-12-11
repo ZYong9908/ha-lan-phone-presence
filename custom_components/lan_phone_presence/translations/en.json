@@ -33,17 +33,32 @@
   "options": {
     "step": {
       "init": {
+        "title": "LAN Phone Presence options",
+        "menu_options": {
+          "polling": "Shared polling and confirmation",
+          "probe": "This phone's probes"
+        }
+      },
+      "polling": {
+        "title": "Shared polling and confirmation",
+        "description": "These settings apply to every phone. Each phone waits after its own scan. The arrival recheck runs once after the first fresh reply. Set it to 0 to use the regular interval.",
+        "data": {
+          "scan_interval": "Away, unknown, or pending polling interval (seconds)",
+          "home_scan_interval": "Home polling interval (seconds)",
+          "arrival_recheck_interval": "First arrival recheck delay (seconds, 0 to disable)",
+          "home_hits": "Fresh scans needed to confirm home",
+          "home_window": "Arrival confirmation window (seconds)",
+          "away_window": "Departure confirmation window (seconds)"
+        }
+      },
+      "probe": {
         "title": "Presence probe settings",
-        "description": "Configured polling starts each cycle after the previous scan finishes. The quiet interval for UDP doubles while home. Candidate ARP checks are at least 30 seconds apart. The maximum ARP wait is 1 second. Current diagnostic codes: {probe_issues}",
+        "description": "The minimum UDP interval doubles while home. Candidate ARP checks are at least 30 seconds apart. Current diagnostic codes are {probe_issues}.",
         "data": {
           "icmp_enabled": "Enable ICMP ping",
           "udp_enabled": "Enable UDP probe",
           "direct_arp_enabled": "Enable direct ARP confirmation while pending",
           "udp_port": "UDP destination port",
-          "scan_interval": "Polling interval (seconds)",
-          "home_hits": "Fresh scans needed to confirm home",
-          "home_window": "Arrival confirmation window (seconds)",
-          "away_window": "Departure confirmation window (seconds)",
           "udp_interval": "Minimum UDP interval per phone (seconds)",
           "arp_wait": "ARP reply wait per probe (seconds)"
         }
@@ -51,7 +66,8 @@
     },
     "error": {
       "no_initial_probe": "Enable at least one of ICMP or UDP to start observing this phone.",
-      "home_window_too_short": "Allow more time than the required number of polling intervals between replies."
+      "arrival_recheck_too_long": "Use a delay shorter than the away polling interval, or enter 0.",
+      "home_window_too_short": "Allow time for each required scan and its polling delay."
     }
   },
   "entity": {

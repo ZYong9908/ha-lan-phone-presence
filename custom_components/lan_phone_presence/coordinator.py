@@ -2,21 +2,24 @@
 
 import asyncio
 import logging
-from collections.abc import Mapping
-from datetime import timedelta
+from collections.abc import Callable, Mapping
+from datetime import datetime
 from time import monotonic
-from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HassJob, HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.dt import utcnow
 
 from .const import (
+    CONF_ARRIVAL_RECHECK_INTERVAL,
     CONF_AWAY_WINDOW,
     CONF_HOME_HITS,
+    CONF_HOME_SCAN_INTERVAL,
     CONF_HOME_WINDOW,
     CONF_SCAN_INTERVAL,
+    MIN_HOME_SAMPLE_INTERVAL,
 )
 from .decision import PresenceDecision
 from .models import Decision, Evidence, Issue, Presence, Sample
@@ -33,27 +36,38 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
         hass: HomeAssistant,
         entry: ConfigEntry,
         scanner: PhoneScanner,
-        options: Mapping[str, Any],
+        options: Mapping[str, int],
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
             config_entry=entry,
             name=f"LAN Phone Presence {entry.entry_id}",
-            update_interval=timedelta(seconds=options[CONF_SCAN_INTERVAL]),
             always_update=False,
         )
         self.scanner = scanner
         self.last_sample: Sample | None = None
         self.issues: tuple[Issue, ...] = ()
+        self._scan_interval: int = options[CONF_SCAN_INTERVAL]
+        self._home_scan_interval: int = options[CONF_HOME_SCAN_INTERVAL]
+        self._arrival_recheck_interval: int = options[CONF_ARRIVAL_RECHECK_INTERVAL]
         self._machine = PresenceDecision(
             options[CONF_HOME_HITS],
             options[CONF_HOME_WINDOW],
             options[CONF_AWAY_WINDOW],
+            home_sample_interval=(
+                self._arrival_recheck_interval or MIN_HOME_SAMPLE_INTERVAL
+            ),
         )
         self.data = self._machine.decision
         self._initialized = False
         self._scan_task: asyncio.Task[Sample] | None = None
+        self._polling = False
+        self._cancel_poll: Callable[[], None] | None = None
+        self._arrival_recheck_at: float | None = None
+        self._poll_job = HassJob(
+            self._async_poll, f"{self.name} refresh interval", cancel_on_shutdown=True
+        )
 
     @callback
     def async_restore(
@@ -70,21 +84,92 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
             self._machine.restore(state, confirmed_at, evidence, monotonic())
             self.async_set_updated_data(self._machine.decision)
 
+    @callback
+    def async_start_polling(self) -> None:
+        """Start the initial scan once the sensor has been added."""
+        self._polling = True
+        self._async_start_refresh()
+
+    @callback
+    def async_stop_polling(self) -> None:
+        """Stop scheduling when the sensor is removed."""
+        self._polling = False
+        self._async_cancel_poll()
+
+    async def async_shutdown(self) -> None:
+        """Cancel the adaptive timer on config entry unload."""
+        self.async_stop_polling()
+        await super().async_shutdown()
+
+    @callback
+    def _async_cancel_poll(self) -> None:
+        if self._cancel_poll is not None:
+            self._cancel_poll()
+            self._cancel_poll = None
+
+    @callback
+    def _async_start_refresh(self) -> None:
+        assert self.config_entry is not None
+        self.config_entry.async_create_background_task(
+            self.hass, self.async_refresh(), f"{self.name} refresh"
+        )
+
+    def _polling_enabled(self) -> bool:
+        assert self.config_entry is not None
+        return (
+            self._polling
+            and not self.config_entry.pref_disable_polling
+            and not self.hass.is_stopping
+        )
+
+    @callback
+    def _async_poll(self, _now: datetime) -> None:
+        self._cancel_poll = None
+        if self._polling_enabled():
+            self._async_start_refresh()
+
+    @callback
+    def _async_schedule_poll(self) -> None:
+        if not self._polling_enabled():
+            return
+        if self._arrival_recheck_at is not None:
+            delay = max(0.0, self._arrival_recheck_at - monotonic())
+        elif self._machine.decision.state == Presence.HOME:
+            delay = self._home_scan_interval
+        else:
+            delay = self._scan_interval
+        self._cancel_poll = async_call_later(self.hass, delay, self._poll_job)
+
     async def _async_update_data(self) -> Decision:
         if not self._initialized or self._scan_task is not None:
             return self._machine.decision
 
+        self._async_cancel_poll()
+        if (
+            self._arrival_recheck_at is not None
+            and monotonic() >= self._arrival_recheck_at
+        ):
+            self._arrival_recheck_at = None
+
+        previous_arrival = self._machine.arrival_started_at
         assert self.config_entry is not None
         self._scan_task = self.config_entry.async_create_background_task(
             self.hass, self.scanner.scan(self.data.state), "LAN Phone Presence scan"
         )
         try:
             sample = await self._scan_task
+            self.last_sample = sample
+            self._report_issues(sample.issues)
+            decision = self._machine.observe(sample, utcnow().isoformat())
+            arrival = self._machine.arrival_started_at
+            if arrival is None:
+                self._arrival_recheck_at = None
+            elif arrival != previous_arrival and self._arrival_recheck_interval:
+                self._arrival_recheck_at = arrival + self._arrival_recheck_interval
+            return decision
         finally:
             self._scan_task = None
-        self.last_sample = sample
-        self._report_issues(sample.issues)
-        return self._machine.observe(sample, utcnow().isoformat())
+            self._async_schedule_poll()
 
     def _report_issues(self, issues: tuple[Issue, ...]) -> None:
         new_issues = sorted(set(issues) - set(self.issues))

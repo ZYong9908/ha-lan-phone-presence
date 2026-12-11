@@ -102,6 +102,17 @@ async def state_is(hass, value):
     return state
 
 
+async def shared_polling_options(hass, entry):
+    menu = await hass.config_entries.options.async_init(entry.entry_id)
+    assert menu["type"] == FlowResultType.MENU
+    form = await hass.config_entries.options.async_configure(
+        menu["flow_id"], {"next_step_id": "polling"}
+    )
+    assert form["type"] == FlowResultType.FORM
+    values = {field.schema: field.default() for field in form["data_schema"].schema}
+    return form["flow_id"], values
+
+
 async def smoke_setup(hass, peer):
     peer_ip = ("nsenter", "-t", peer, "-n", "ip", "-4", "addr")
     await run(*peer_ip, "del", f"{ADDRESS}/24", "dev", "phone-test0")
@@ -122,9 +133,14 @@ async def smoke_setup(hass, peer):
     await state_is(hass, "pending_home")
     home = await state_is(hass, "home")
     assert home.attributes["last_confirmation_evidence"] == "icmp_reply"
-    assert (await hass.config_entries.options.async_init(entry.entry_id))[
-        "type"
-    ] == FlowResultType.FORM
+    flow_id, polling = await shared_polling_options(hass, entry)
+    assert polling["home_scan_interval"] == 20
+    updated = await hass.config_entries.options.async_configure(
+        flow_id, polling | {"home_scan_interval": 25}
+    )
+    assert updated["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await state_is(hass, "home")
 
     await run(*peer_ip, "add", f"{NEW_ADDRESS}/24", "dev", "phone-test0")
     registry = er.async_get(hass)
@@ -143,7 +159,7 @@ async def smoke_setup(hass, peer):
     assert await hass.config_entries.async_reload(entry.entry_id)
     await state_is(hass, "home")
     print(
-        f"HA {__version__}: offline add, ICMP arrival, options, reconfigure and reload passed."
+        f"HA {__version__}: offline add, ICMP arrival, shared options, reconfigure and reload passed."
     )
 
 
@@ -154,10 +170,14 @@ async def smoke_restore(hass):
     entries = hass.config_entries.async_entries(DOMAIN)
     assert len(entries) == 1
     assert entries[0].data[CONF_HOST] == NEW_ADDRESS
+    _, polling = await shared_polling_options(hass, entries[0])
+    assert polling["home_scan_interval"] == 25
     await hass.config_entries.async_remove(entries[0].entry_id)
     assert hass.states.get(ENTITY) is None
     assert not hass.config_entries.async_entries(DOMAIN)
-    print(f"HA {__version__}: persisted restoration and removal passed.")
+    print(
+        f"HA {__version__}: persisted shared options, restoration and removal passed."
+    )
 
 
 async def main(config_dir, phase, peer):

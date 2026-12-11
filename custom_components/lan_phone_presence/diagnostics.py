@@ -3,7 +3,8 @@
 from homeassistant.core import HomeAssistant
 
 from . import PresenceEntry
-from .const import CONF_EXPECTED_MAC, DEFAULT_OPTIONS
+from .const import CONF_EXPECTED_MAC, DEFAULT_PROBE_OPTIONS
+from .polling import async_get_polling_settings
 
 
 async def async_get_config_entry_diagnostics(
@@ -14,8 +15,9 @@ async def async_get_config_entry_diagnostics(
     scanner = coordinator.scanner
     route = scanner.route
     sample = coordinator.last_sample
+    polling = await async_get_polling_settings(hass)
     result = {
-        "options": DEFAULT_OPTIONS | entry.options,
+        "options": DEFAULT_PROBE_OPTIONS | entry.options | polling.values,
         "interface": route.interface if route else None,
         "expected_mac_configured": bool(entry.data.get(CONF_EXPECTED_MAC)),
         "arp_capture_issue": scanner.capture_issue,
