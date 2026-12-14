@@ -26,28 +26,32 @@ You can save or reconfigure an entry while the phone is offline. The background 
 | Option | Default |
 | --- | --- |
 | ICMP | Enabled, one ping with a 1 s reply deadline |
-| UDP | Enabled, port 5353 |
-| Direct ARP confirmation | Enabled in pending states, at least 30 s apart |
+| UDP | Enabled, targeted mDNS query on port 5353 |
+| Direct ARP confirmation | Enabled while pending, at least 30 s apart except at the departure deadline |
 | Home polling | 20 s after each completed scan while home |
 | Away, unknown, or pending polling | 5 s after each completed scan |
 | First arrival recheck | 3 s after the first fresh result when confirming arrival |
 | Arrival | Two fresh scans within 30 s |
 | Departure | 90 s without fresh evidence, followed by an active recheck |
-| Minimum UDP interval | 15 s per phone, doubled while the sensor is `home` |
-| ARP receive window | 1 s per probe, configurable from 0.1 to 1 s |
+| Minimum UDP interval | 15 s per phone, doubled while stably home, with an exception for the final departure check |
+| ARP and mDNS receive window | 1 s per probe, configurable from 0.1 to 1 s |
 
 Open **Configure** for any phone and choose **Shared polling and confirmation** to set the intervals and confirmation thresholds for all phones. Saving reloads the active phone entries so they use the new settings. Each phone schedules and completes its own scans. Choose **This phone's probes** to adjust ICMP, UDP or ARP for an individual phone.
 
 The first arrival recheck runs once per confirmation window. Further scans use the away or pending interval until arrival is confirmed. Set the recheck delay to 0 to use the regular interval throughout.
 
-On upgrade from 0.1.1, the shared defaults take effect for existing phones, including phones with customized timing. Enter any timing you want to use for all phones under **Shared polling and confirmation**.
+Restart Home Assistant after upgrading from 0.1.3 to 0.1.4. Your phones, entities and polling settings carry over. Phones with UDP enabled on port 5353 automatically use mDNS. Other ports retain the four-byte `ping` payload.
 
 ## How the observation works
 
-1. A successful ICMP echo reply is fresh evidence. When an expected MAC is set, the current neighbor mapping must also match it for the ICMP result to count.
-2. When ICMP supplies no accepted reply, the scan can send four ASCII bytes, `ping`, to the configured UDP port. This is an arbitrary UDP datagram. The integration listens for Ethernet ARP replies during that window. It verifies the sender IPv4, the optional expected sender MAC, and that the reply is addressed to the local interface. The response it uses is ARP. The UDP socket only sends.
-3. A pending observation can request direct ARP when ICMP and the UDP window provide insufficient evidence. A previously cached neighbor entry is diagnostic context. Only fresh replies update the arrival count or reset the departure timer.
-4. A valid unanswered scan starts the departure check. At the end of the window, a new scan rechecks the phone. If ICMP supplies no accepted reply, enabled direct ARP can run immediately. With direct ARP turned off, enabled UDP can run immediately. The sensor confirms departure when the recheck completes with a valid unanswered result. A fresh reply clears the candidate, and a probe failure restarts the timer after the next valid miss. For ICMP-only observation, disable both UDP and direct ARP in the options.
+**Each scan counts at most once.** An accepted ICMP, ARP or mDNS reply provides fresh evidence. Even if the same scan receives both ARP and mDNS replies, arrival still requires another successful scan. A cached neighbor or a successful send cannot refresh presence.
+
+1. **Ping first.** If UDP or direct ARP is enabled and the system needs to resolve or probe the neighbor, the integration also listens for ARP during ping. A phone can answer address resolution while ignoring echo requests.
+2. **Try mDNS if needed.** After an unanswered ping or when ICMP is disabled, the scanner can send a rate-limited, direct unicast query for `_services._dns-sd._udp.local.` to the phone on UDP 5353 and listen for ARP at the same time. A reply must come from the target IP and port 5353, repeat the transaction ID and question, and contain a valid service-type PTR answer with a positive TTL. Other UDP ports only trigger an ARP observation window.
+3. **Check with direct ARP.** During a pending decision, the scanner can send a direct ARP request if the earlier probes yielded no fresh evidence. An ARP reply must come from the target IP, match the optional expected MAC and be addressed to the local interface. If configured, the expected MAC must also match the current neighbor mapping for ICMP and mDNS replies to count.
+4. **Recheck before departure.** After a valid miss while home, the scanner checks for 90 seconds of silence from the last fresh reply by default. At the deadline it retries enabled probes in order, bypassing the normal mDNS and direct ARP intervals as needed. Any fresh reply cancels departure. The sensor publishes `away` only after a valid unanswered recheck. A probe error without fresh evidence restarts the timer on the next valid miss.
+
+Some phones have no advertised services or ignore unicast queries while asleep. A single unanswered mDNS query cannot confirm departure. For ICMP-only observation, disable both UDP and direct ARP in the options.
 
 | State | Meaning |
 | --- | --- |
@@ -59,13 +63,16 @@ The sensor reports the last confirmed state, its confirmation time, and the evid
 
 ## Diagnostics and device coverage
 
-From the integration entry, choose **Download diagnostics** to view the selected interface, current confirmation phase, latest fresh reply time, and most recent departure recheck. The recheck includes the neighbor states, attempted probes, and any errors. State and diagnostics live in Home Assistant. The diagnostics omit the phone IP and MAC.
+Choose **Download diagnostics** on the phone entry. `latest_scan` shows the latest scan and `last_departure_recheck` shows the most recent active recheck. Each confirmed departure saves up to 120 scans from the preceding 180 seconds, including the final check, in `last_departure_scans`. This snapshot survives a return home until the next confirmed departure, entry reload or Home Assistant restart. It stays in memory. Diagnostics omit the phone IP, MAC and advertised service names.
+
+Check `mdns_sent` and `mdns_reply` to distinguish sending a query from accepting a reply. `arp_observed_in` indicates whether an ARP reply arrived during `icmp`, `udp` or `direct_arp`. Compare `checked_at`, `neighbor_before`, `neighbor_after` and `valid_no_reply` to reconstruct the scans leading up to departure.
 
 - `arp_capture_denied` indicates socket access was denied. Check `CAP_NET_RAW`. `arp_capture_failed` indicates the capture or kernel timestamps are unavailable.
 - `ping_missing`, `ping_failed`, and `ping_timeout` indicate a missing command, a process error, or a timeout of the process itself.
-- `icmp_mac_unverified` indicates that the neighbor mapping could not confirm the expected MAC. Check the phone's private Wi-Fi address and DHCP reservation.
+- `icmp_mac_unverified` or `mdns_mac_unverified` indicates that the neighbor mapping could not confirm the expected MAC. Check the phone's private Wi-Fi address and DHCP reservation.
+- `mdns_receive_failed` indicates a system error while receiving mDNS replies.
 - `route_unavailable`, `interface_unavailable`, and `not_on_link` point to the interface or network path from the Home Assistant runtime to the phone.
 
-Synthetic Linux peers exercise the real ICMP, UDP and ARP paths. Lock-screen and deep-sleep behavior on physical phones remains unverified. The UDP payload is based on the observable behavior of iPhone Device Tracker 2.5.0. [Upstream project](https://github.com/mudape/iphonedetect/tree/2.5.0)
+Synthetic Linux peers exercise the real ICMP, ARP and mDNS paths. Lock-screen and deep-sleep behavior on physical phones remains unverified. The plain UDP payload follows the behavior of [iPhone Device Tracker 2.5.0](https://github.com/mudape/iphonedetect/tree/2.5.0). See [RFC 6762 section 5.5](https://www.rfc-editor.org/rfc/rfc6762#section-5.5) and [RFC 6763 section 9](https://www.rfc-editor.org/rfc/rfc6763#section-9) for the directed mDNS query.
 
 [Development and verification](docs/validation.md) · [License](LICENSE)

@@ -29,8 +29,14 @@ async def run(*command):
 async def smoke_network(config_dir, peer):
     # Import the same copy that the clean instance will load.
     sys.path.insert(0, config_dir)
-    from custom_components.lan_phone_presence.models import ArpTrigger
+    from custom_components.lan_phone_presence.const import DEFAULT_PROBE_OPTIONS
+    from custom_components.lan_phone_presence.models import (
+        ArpTrigger,
+        Evidence,
+        Presence,
+    )
     from custom_components.lan_phone_presence.network import LinuxNetwork, parse_mac
+    from custom_components.lan_phone_presence.scanner import PhoneScanner
 
     network = await asyncio.to_thread(LinuxNetwork)
     target = IPv4Address(ADDRESS)
@@ -54,6 +60,12 @@ async def smoke_network(config_dir, peer):
     await peer_icmp(1)
     assert not await network.ping(target, route)
     await run("ip", "-4", "neigh", "del", ADDRESS, "dev", route.interface)
+    scanner = PhoneScanner(network, target, mac, DEFAULT_PROBE_OPTIONS)
+    passive = await scanner.scan(Presence.HOME)
+    assert passive.arp_reply and passive.arp_reply.trigger == ArpTrigger.ICMP, passive
+    assert passive.icmp_attempted and not passive.icmp_reply
+    assert not passive.udp_sent and not passive.direct_arp_sent
+    await run("ip", "-4", "neigh", "del", ADDRESS, "dev", route.interface)
     receiver = await asyncio.create_subprocess_exec(
         "nsenter",
         "-t",
@@ -62,12 +74,20 @@ async def smoke_network(config_dir, peer):
         sys.executable,
         "-u",
         "-c",
-        "import socket\n"
+        "import socket, struct\n"
         "with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:\n"
         "    s.bind(('192.0.2.10', 5353))\n"
         "    s.settimeout(5)\n"
         "    print('ready')\n"
-        "    print(s.recv(16).hex())\n",
+        "    for _ in range(2):\n"
+        "        query, sender = s.recvfrom(4096)\n"
+        "        assert sender[0] == '192.0.2.2' and sender[1] != 5353\n"
+        "        assert query[2:12] == struct.pack('!5H', 0, 1, 0, 0, 0)\n"
+        "        assert query[12:] == b'\\x09_services\\x07_dns-sd\\x04_udp\\x05local\\0\\0\\x0c\\0\\x01'\n"
+        "        header = query[:2] + struct.pack('!5H', 0x8400, 1, 1, 0, 0)\n"
+        "        service = b'\\x05_http\\x04_tcp\\x05local\\0'\n"
+        "        answer = b'\\xc0\\x0c' + struct.pack('!HHIH', 12, 1, 10, len(service)) + service\n"
+        "        s.sendto(header + query[12:] + answer, sender)\n",
         stdout=asyncio.subprocess.PIPE,
     )
     try:
@@ -77,7 +97,11 @@ async def smoke_network(config_dir, peer):
             assert udp.sent and udp.issue is None and udp.reply is not None, udp
             assert udp.reply.ip == target and udp.reply.mac == mac
             assert udp.reply.trigger is ArpTrigger.UDP
-            assert await receiver.stdout.readline() == b"70696e67\n"
+            assert udp.mdns_sent and udp.mdns_reply, udp
+            # The IP now has a neighbor mapping. The next scan needs mDNS alone.
+            recheck = await scanner.scan(Presence.PENDING_AWAY, departure_recheck=True)
+            assert recheck.evidence == Evidence.MDNS_REPLY, recheck
+            assert not recheck.direct_arp_sent and not recheck.no_reply
             assert await receiver.wait() == 0
     finally:
         if receiver.returncode is None:
@@ -92,7 +116,9 @@ async def smoke_network(config_dir, peer):
     )
     assert rejected.sent and rejected.issue is None and rejected.reply is None
     await peer_icmp(0)
-    print("Synthetic link: ICMP, UDP payload, fresh ARP and MAC filtering passed.")
+    print(
+        "ICMP, ARP during ping, mDNS with and without ARP, direct ARP and MAC filtering passed."
+    )
 
 
 async def state_is(hass, value):
@@ -180,6 +206,7 @@ async def smoke_restore(hass):
     await state_is(hass, "away")
     report = await async_get_config_entry_diagnostics(hass, entries[0])
     recheck = report["last_departure_recheck"]
+    assert recheck["mdns_sent"] and not recheck["mdns_reply"]
     assert recheck["direct_arp_sent"] and recheck["valid_no_reply"]
     assert recheck["preceding_fresh_reply_at"] is None
     await hass.config_entries.async_remove(entries[0].entry_id)

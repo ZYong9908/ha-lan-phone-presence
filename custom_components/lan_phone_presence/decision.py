@@ -3,7 +3,7 @@
 from dataclasses import replace
 
 from .const import MIN_HOME_SAMPLE_INTERVAL
-from .models import Decision, Evidence, Presence, Sample
+from .models import FRESH_EVIDENCE, Decision, Evidence, Presence, Sample
 
 
 class PresenceDecision:
@@ -72,7 +72,7 @@ class PresenceDecision:
         self._last_sample = now
         evidence = sample.evidence
 
-        if evidence in (Evidence.ICMP_REPLY, Evidence.ARP_REPLY):
+        if evidence in FRESH_EVIDENCE:
             self._observe_reply(now, observed_at, evidence)
         elif evidence == Evidence.PROBE_ERROR:
             self._last_fresh = None

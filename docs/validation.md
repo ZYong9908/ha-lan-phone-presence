@@ -28,25 +28,25 @@ PYTHONPATH="$CORE_SOURCE:$CORE_SOURCE/packages/hassfest" \
   --integration-path "$PROJECT/custom_components/lan_phone_presence"
 ```
 
-| Check | Result for 0.1.3 |
+| Check | Result for 0.1.4 |
 | --- | --- |
-| Pytest with Core 2026.12.0 | 59 passed, with dependency deprecation warnings from HA and backoff. |
-| Pytest with `pytest-homeassistant-custom-component` | 59 passed on Core 2026.10.4. |
+| Pytest with Core 2026.12.0 | 70 passed, 5 warnings. |
+| Pytest with `pytest-homeassistant-custom-component` | 70 passed on Core 2026.10.4. |
 | Ruff lint and format | Passed. |
 | Core 2026.12.0 Hassfest | One integration checked, zero invalid. |
 | HACS GitHub Action | The workflow runs all checks. See GitHub Actions for hosted results. |
 | Core 2026.12.0 smoke test | Added the phone offline and confirmed arrival after it came online. Restart restored the confirmed state and shared settings, then an active recheck confirmed departure. Reconfigure, reload, and removal passed. |
 | BusyBox compatibility | Unit tests cover the fallback to text output and route and neighbor parsing. The full network smoke test also passed with the Alpine Linux 3.24.3 probes in 0.1.1. |
-| Linux network smoke test | Fresh ICMP, a one-second unanswered echo, UDP payload `70696e67`, ARP replies during UDP and direct-ARP windows, and rejection of an unexpected MAC passed. The synthetic peer only received the UDP datagram. |
+| Linux network smoke test | The peer answered ICMP, then ignored it. With an empty neighbor table, the scanner observed ARP during ping. The peer validated a DNS-SD query on UDP 5353 and returned a PTR record. The scanner received mDNS with ARP and also accepted mDNS alone during a departure recheck. Direct ARP and unexpected MAC rejection passed. |
 | Physical phones | Lock-screen and deep-sleep behavior remain to be measured. |
 
-The suite covers shared settings, adaptive polling, independent phone scans, IPv4 routes, ARP filtering, and restoration. It checks that pending decisions add no Recorder rows and that a fresh reply, a valid unanswered check, and an error each produce the expected result during departure recheck.
+The suite covers shared settings, adaptive polling, independent phone scans, IPv4 routes, ARP filtering, and restoration. It checks that pending decisions add no Recorder rows, concurrent replies count once, and a fresh reply, a valid unanswered check, and an error each produce the expected result during departure recheck. mDNS tests cover the source IP and port, transaction ID, question, compressed names, malformed records, TTL, MAC conflicts and receive failures.
 
 ## Files in this repository
 
 | Area | Files |
 | --- | --- |
-| Integration | `__init__.py`, `config_flow.py`, `const.py`, `coordinator.py`, `decision.py`, `diagnostics.py`, `models.py`, `network.py`, `polling.py`, `scanner.py`, and `sensor.py` under `custom_components/lan_phone_presence` |
+| Integration | `__init__.py`, `config_flow.py`, `const.py`, `coordinator.py`, `decision.py`, `diagnostics.py`, `mdns.py`, `models.py`, `network.py`, `polling.py`, `scanner.py`, and `sensor.py` under `custom_components/lan_phone_presence` |
 | Integration metadata and UI text | `manifest.json`, `strings.json`, `translations/en.json`, `translations/zh-Hans.json`, and `brand/icon.png` under the integration directory |
 | Tests | `test_decision.py`, `test_network.py`, `test_integration.py`, `smoke_linux.py`, and `smoke_linux.sh` under `tests` |
 | GitHub validation | `hassfest.yaml`, `hacs.yaml`, and `tests.yaml` under `.github/workflows` |
@@ -55,7 +55,9 @@ The suite covers shared settings, adaptive polling, independent phone scans, IPv
 
 ## Physical device verification
 
-On a test network with a physical phone, compare ICMP-only, UDP with ARP observation, and direct ARP during candidate states. Record known physical presence, lock state, SSID/AP aliases, echo results, UDP transmission time, matching ARP sender and receive time, the kernel neighbor state before and after the probe, and the HA decision time. Repeat with the screen active, locked or asleep, during AP roaming, after a restart, and after departure. For a public report, replace the addresses and network names with synthetic values.
+Keep polling and confirmation settings fixed when comparing releases. Record actual departures and returns, phone lock state and access point association times. Include a night with the phone locked, an access point handoff, a restart and a known departure.
+
+After an unexpected departure, download diagnostics before the next departure, reload or restart. Use `last_departure_scans` to compare the final 180 seconds of checks with the access point timeline. Check whether the scanner received an echo, accepted an mDNS reply, observed ARP during ping, UDP or direct ARP, or saw only a cached mapping. Count unexpected departures and their total duration separately from the time to detect known departures and arrivals. Remove identifying information before sharing results.
 
 ## GitHub publication
 

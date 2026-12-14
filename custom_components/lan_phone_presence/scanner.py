@@ -13,6 +13,7 @@ from .const import (
     CONF_UDP_INTERVAL,
     CONF_UDP_PORT,
     DIRECT_ARP_INTERVAL,
+    MDNS_PORT,
 )
 from .models import ArpAttempt, ArpTrigger, Issue, Neighbor, Presence, Route, Sample
 from .network import LinuxNetwork, ProbeError
@@ -74,7 +75,7 @@ class PhoneScanner:
         return result
 
     async def scan(self, state: Presence, *, departure_recheck: bool = False) -> Sample:
-        """Sample ICMP, a rate-limited ARP window, and the neighbor cache."""
+        """Combine current ICMP, ARP and mDNS replies into one sample."""
         try:
             route = await self._get_route()
         except ProbeError as err:
@@ -87,9 +88,22 @@ class PhoneScanner:
         after = None
         ping_reply = False
         ping_miss = False
+        passive = ArpAttempt()
         if self._options[CONF_ICMP]:
             try:
-                ping_reply = await self._network.ping(self._target, route)
+                # A silent phone can answer address resolution before ping times out.
+                # Avoid opening a packet socket on every healthy, cached ping.
+                if (self._options[CONF_UDP] or self._options[CONF_DIRECT_ARP]) and (
+                    before is None
+                    or before.mac is None
+                    or not {"FAILED", "INCOMPLETE", "PROBE"}.isdisjoint(before.states)
+                ):
+                    ping_reply, passive = await self._network.ping_with_arp(
+                        self._target, route, self._mac, self._options[CONF_ARP_WAIT]
+                    )
+                    self.capture_issue = passive.issue
+                else:
+                    ping_reply = await self._network.ping(self._target, route)
                 ping_miss = not ping_reply
             except ProbeError as err:
                 issues.append(err.issue)
@@ -102,20 +116,31 @@ class PhoneScanner:
 
         udp = ArpAttempt()
         direct = ArpAttempt()
-        if not ping_reply:
+        mdns_reply = False
+        if not ping_reply and passive.reply is None:
             direct_enabled = self._options[CONF_DIRECT_ARP]
+            udp_port = self._options[CONF_UDP_PORT]
             udp_interval = self._options[CONF_UDP_INTERVAL] * (
                 2 if state == Presence.HOME else 1
             )
             if self._options[CONF_UDP] and (
-                (departure_recheck and not direct_enabled)
+                (departure_recheck and (udp_port == MDNS_PORT or not direct_enabled))
                 or self._clock() - self._last_udp >= udp_interval
             ):
                 self._last_udp = self._clock()
                 udp = await self._arp(route, ArpTrigger.UDP)
+                if udp.sent:
+                    after = None
+                mdns_reply = udp.mdns_reply
+                if mdns_reply and self._mac is not None:
+                    after = await self._neighbor(route, issues)
+                    if after is None or after.mac != self._mac:
+                        mdns_reply = False
+                        issues.append(Issue.MDNS_MAC_UNVERIFIED)
             if (
                 direct_enabled
                 and udp.reply is None
+                and not mdns_reply
                 and (
                     departure_recheck
                     or (
@@ -127,22 +152,28 @@ class PhoneScanner:
                 self._last_direct = self._clock()
                 direct = await self._arp(route, ArpTrigger.DIRECT_ARP)
 
-        if after is None or udp.sent or direct.sent:
+        if after is None or direct.sent:
             after = await self._neighbor(route, issues)
         issues.extend(
-            issue for issue in (udp.issue, direct.issue, self.capture_issue) if issue
+            issue
+            for issue in (passive.issue, udp.issue, direct.issue, self.capture_issue)
+            if issue
         )
+        arp_reply = passive.reply or udp.reply or direct.reply
         return Sample(
             monotonic=self._clock(),
+            icmp_attempted=self._options[CONF_ICMP],
             icmp_reply=ping_reply,
             udp_sent=udp.sent,
             direct_arp_sent=direct.sent,
-            arp_reply=udp.reply or direct.reply,
+            arp_reply=arp_reply,
             neighbor_before=before,
             neighbor_after=after,
             no_reply=not issues
             and (ping_miss or udp.sent or direct.sent)
-            and not (ping_reply or udp.reply or direct.reply),
+            and not (ping_reply or arp_reply or mdns_reply),
             issues=tuple(dict.fromkeys(issues)),
             departure_recheck=departure_recheck,
+            mdns_sent=udp.mdns_sent,
+            mdns_reply=mdns_reply,
         )

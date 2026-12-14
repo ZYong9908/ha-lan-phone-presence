@@ -12,7 +12,8 @@ from contextlib import ExitStack, suppress
 from ipaddress import IPv4Address
 from struct import Struct
 
-from .const import UDP_PAYLOAD
+from .const import MDNS_PORT, UDP_PAYLOAD
+from .mdns import matches_service_response, service_query
 from .models import ArpAttempt, ArpReply, ArpTrigger, Issue, Neighbor, Route
 
 _COMMAND_TIMEOUT = 2
@@ -189,19 +190,48 @@ def _send_arp(capture: socket.socket, target: IPv4Address, route: Route) -> None
         raise OSError("Short ARP send")
 
 
-async def _send_udp(target: IPv4Address, route: Route, port: int) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as transport:
+def _open_udp(route: Route) -> socket.socket:
+    transport = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
         transport.setsockopt(
             socket.SOL_SOCKET, socket.SO_BINDTODEVICE, route.interface.encode() + b"\0"
         )
         transport.bind((str(route.source), 0))
         transport.setblocking(False)
-        async with asyncio.timeout(_COMMAND_TIMEOUT):
-            started_ns = time.time_ns()
-            await asyncio.get_running_loop().sock_sendto(
-                transport, UDP_PAYLOAD, (str(target), port)
-            )
-        return started_ns
+    except OSError:
+        transport.close()
+        raise
+    return transport
+
+
+async def _send_udp(
+    transport: socket.socket, target: IPv4Address, port: int, payload: bytes
+) -> int:
+    async with asyncio.timeout(_COMMAND_TIMEOUT):
+        started_ns = time.time_ns()
+        await asyncio.get_running_loop().sock_sendto(
+            transport, payload, (str(target), port)
+        )
+    return started_ns
+
+
+async def _receive_mdns(
+    transport: socket.socket, target: IPv4Address, query: bytes, window: float
+) -> tuple[bool, Issue | None]:
+    loop = asyncio.get_running_loop()
+    peer = (str(target), MDNS_PORT)
+    deadline = loop.time() + window
+    try:
+        async with asyncio.timeout_at(deadline):
+            while loop.time() < deadline:
+                packet, source = await loop.sock_recvfrom(transport, 65535)
+                if source == peer and matches_service_response(packet, query):
+                    return True, None
+    except TimeoutError, ConnectionRefusedError:
+        pass
+    except OSError:
+        return False, Issue.MDNS_RECEIVE_FAILED
+    return False, None
 
 
 def _text_route(output: str) -> list[dict]:
@@ -397,6 +427,49 @@ class LinuxNetwork:
         except OSError:
             return Issue.ARP_CAPTURE_FAILED
 
+    async def ping_with_arp(
+        self,
+        target: IPv4Address,
+        route: Route,
+        expected_mac: bytes | None,
+        window: float,
+    ) -> tuple[bool, ArpAttempt]:
+        """Observe address resolution during ping, without sending extra traffic."""
+        try:
+            capture = _open_arp(route.interface)
+        except OSError as err:
+            issue = (
+                Issue.ARP_CAPTURE_DENIED
+                if isinstance(err, PermissionError)
+                else Issue.ARP_CAPTURE_FAILED
+            )
+            return await self.ping(target, route), ArpAttempt(issue=issue)
+
+        with capture:
+            listener = asyncio.create_task(
+                _receive_arp(
+                    capture,
+                    target,
+                    route,
+                    expected_mac,
+                    time.time_ns(),
+                    window,
+                    ArpTrigger.ICMP,
+                )
+            )
+            try:
+                echo = await self.ping(target, route)
+            finally:
+                # End the passive window with the ping, even on a quick echo or unload.
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+            if listener.cancelled():
+                return echo, ArpAttempt()
+            try:
+                return echo, ArpAttempt(reply=listener.result())
+            except OSError:
+                return echo, ArpAttempt(issue=Issue.ARP_CAPTURE_FAILED)
+
     async def arp_probe(
         self,
         target: IPv4Address,
@@ -406,7 +479,7 @@ class LinuxNetwork:
         window: float,
         udp_port: int,
     ) -> ArpAttempt:
-        """Send one probe and observe its short ARP-only receive window."""
+        """Send one probe and listen for fresh ARP and mDNS replies."""
         with ExitStack() as stack:
             capture = None
             issue = None
@@ -420,9 +493,16 @@ class LinuxNetwork:
             if trigger == ArpTrigger.DIRECT_ARP and capture is None:
                 return ArpAttempt(issue=issue)
 
+            query = None
+            transport = None
             try:
                 if trigger == ArpTrigger.UDP:
-                    started_ns = await _send_udp(target, route, udp_port)
+                    if udp_port == MDNS_PORT:
+                        query = service_query()
+                    transport = stack.enter_context(_open_udp(route))
+                    started_ns = await _send_udp(
+                        transport, target, udp_port, query or UDP_PAYLOAD
+                    )
                 else:
                     assert capture is not None
                     started_ns = time.time_ns()
@@ -435,12 +515,32 @@ class LinuxNetwork:
                 )
                 return ArpAttempt(issue=issue or send_issue)
 
-            if capture is None:
-                return ArpAttempt(sent=True, issue=issue)
-            try:
-                reply = await _receive_arp(
-                    capture, target, route, expected_mac, started_ns, window, trigger
-                )
-            except OSError:
-                return ArpAttempt(sent=True, issue=Issue.ARP_CAPTURE_FAILED)
-            return ArpAttempt(sent=True, reply=reply)
+            reply = None
+            async with asyncio.TaskGroup() as receivers:
+                mdns_task = None
+                if query is not None:
+                    assert transport is not None
+                    mdns_task = receivers.create_task(
+                        _receive_mdns(transport, target, query, window)
+                    )
+                if capture is not None:
+                    try:
+                        reply = await _receive_arp(
+                            capture,
+                            target,
+                            route,
+                            expected_mac,
+                            started_ns,
+                            window,
+                            trigger,
+                        )
+                    except OSError:
+                        issue = Issue.ARP_CAPTURE_FAILED
+            mdns_reply, mdns_issue = mdns_task.result() if mdns_task else (False, None)
+            return ArpAttempt(
+                sent=True,
+                reply=reply,
+                issue=issue or mdns_issue,
+                mdns_sent=query is not None,
+                mdns_reply=mdns_reply,
+            )

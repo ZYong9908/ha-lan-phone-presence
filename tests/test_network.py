@@ -4,7 +4,7 @@ import asyncio
 import socket
 from ipaddress import IPv4Address
 from struct import pack
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
@@ -12,7 +12,13 @@ from custom_components.lan_phone_presence import network
 from custom_components.lan_phone_presence.const import (
     CONF_DIRECT_ARP,
     CONF_ICMP,
+    CONF_UDP,
     DEFAULT_PROBE_OPTIONS,
+    MDNS_PORT,
+)
+from custom_components.lan_phone_presence.mdns import (
+    matches_service_response,
+    service_query,
 )
 from custom_components.lan_phone_presence.models import (
     ArpAttempt,
@@ -30,6 +36,85 @@ TARGET = IPv4Address("192.0.2.10")
 PHONE_MAC = bytes.fromhex("020000000010")
 OTHER_MAC = bytes.fromhex("020000000020")
 ROUTE = Route("test0", IPv4Address("192.0.2.2"), bytes.fromhex("020000000002"))
+
+
+def service_response(query: bytes, *, ttl: int = 10) -> bytes:
+    service = b"\x05_http\x04_tcp\x05local\0"
+    return (
+        query[:2]
+        + pack("!5H", 0x8400, 1, 1, 0, 0)
+        + query[12:]
+        + b"\xc0\x0c"
+        + pack("!HHIH", 12, 1, ttl, len(service))
+        + service
+    )
+
+
+def test_mdns_requires_a_fresh_matching_service_answer():
+    query = service_query()
+    assert query[2:12] == pack("!5H", 0, 1, 0, 0, 0)
+    assert query[12:] == b"\x09_services\x07_dns-sd\x04_udp\x05local\0\0\x0c\0\x01"
+    response = service_response(query)
+    assert matches_service_response(response, query)
+    assert not matches_service_response(query, query)
+    assert not matches_service_response(bytes([response[0] ^ 1]) + response[1:], query)
+    assert not matches_service_response(response[:-1], query)
+    assert not matches_service_response(service_response(query, ttl=0), query)
+    assert not matches_service_response(
+        response.replace(b"_services", b"_unrelated"), query
+    )
+    assert not matches_service_response(response.replace(b"_tcp", b"_bad"), query)
+    assert not matches_service_response(
+        response[:2] + b"\x86\x00" + response[4:], query
+    )
+    assert not matches_service_response(
+        response[: len(query)]
+        + pack("!H", 0xC000 | len(query))
+        + response[len(query) + 2 :],
+        query,
+    )
+
+
+def test_mdns_accepts_compressed_service_name():
+    query = service_query()
+    local = query.index(b"\x05local")
+    compressed = b"\x05_http\x04_tcp" + pack("!H", 0xC000 | local)
+    header = query[:2] + pack("!5H", 0x8400, 1, 1, 0, 0)
+    answer = b"\xc0\x0c" + pack("!HHIH", 12, 1, 10, len(compressed)) + compressed
+    assert matches_service_response(header + query[12:] + answer, query)
+
+
+async def test_mdns_only_accepts_the_configured_source(monkeypatch):
+    query = service_query()
+    response = service_response(query)
+    target = (str(TARGET), MDNS_PORT)
+    receive = AsyncMock(
+        side_effect=[
+            (response, ("192.0.2.20", MDNS_PORT)),
+            (response, (str(TARGET), 49152)),
+            (response[:-1], target),
+            (response, target),
+        ]
+    )
+    monkeypatch.setattr(asyncio.get_running_loop(), "sock_recvfrom", receive)
+    assert await network._receive_mdns(Mock(), TARGET, query, 1) == (True, None)
+    assert receive.await_count == 4
+
+
+@pytest.mark.parametrize(
+    ("error", "issue"),
+    [(TimeoutError(), None), (OSError(), Issue.MDNS_RECEIVE_FAILED)],
+)
+async def test_mdns_distinguishes_silence_from_receive_errors(
+    monkeypatch, error, issue
+):
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "sock_recvfrom", AsyncMock(side_effect=error)
+    )
+    assert await network._receive_mdns(Mock(), TARGET, service_query(), 1) == (
+        False,
+        issue,
+    )
 
 
 def arp_frame(*, opcode=2, ip=TARGET, mac=PHONE_MAC, protocol=0x0806, recipient=ROUTE):
@@ -107,16 +192,48 @@ async def test_arp_kernel_timestamp_filters_queued_and_late_frames():
 
 async def test_raw_permission_uses_cache_without_claiming_a_reply(monkeypatch):
     monkeypatch.setattr(network, "_open_arp", Mock(side_effect=PermissionError))
+    transport = MagicMock()
+    transport.__enter__.return_value = transport
+    monkeypatch.setattr(network, "_open_udp", Mock(return_value=transport))
     send = AsyncMock()
     monkeypatch.setattr(network, "_send_udp", send)
     backend = network.LinuxNetwork()
-    udp = await backend.arp_probe(TARGET, ROUTE, PHONE_MAC, ArpTrigger.UDP, 1, 5353)
+    udp = await backend.arp_probe(TARGET, ROUTE, PHONE_MAC, ArpTrigger.UDP, 1, 9999)
     direct = await backend.arp_probe(
         TARGET, ROUTE, PHONE_MAC, ArpTrigger.DIRECT_ARP, 1, 5353
     )
     assert udp == ArpAttempt(sent=True, issue=Issue.ARP_CAPTURE_DENIED)
     assert direct == ArpAttempt(issue=Issue.ARP_CAPTURE_DENIED)
-    send.assert_awaited_once_with(TARGET, ROUTE, 5353)
+    send.assert_awaited_once_with(transport, TARGET, 9999, b"ping")
+
+
+async def test_cancel_ping_closes_passive_arp_window(monkeypatch):
+    backend = network.LinuxNetwork()
+    capture = MagicMock()
+    monkeypatch.setattr(network, "_open_arp", Mock(return_value=capture))
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def listen(*args):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(network, "_receive_arp", listen)
+
+    async def silent_ping(*args):
+        await asyncio.Future()
+
+    monkeypatch.setattr(backend, "ping", silent_ping)
+    task = asyncio.create_task(backend.ping_with_arp(TARGET, ROUTE, PHONE_MAC, 1))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set()
+    capture.__exit__.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -217,12 +334,50 @@ async def test_probe_schedule_and_cache_have_distinct_evidence(backend):
     assert not cooled.udp_sent and not cooled.direct_arp_sent
     final = await scanner.scan(Presence.PENDING_AWAY, departure_recheck=True)
     assert final.departure_recheck and final.no_reply
-    assert final.direct_arp_sent and not final.udp_sent
+    assert final.direct_arp_sent and final.udp_sent
     backend.ping.return_value = True
     now = 61
     direct_ping = await scanner.scan(Presence.HOME)
     assert direct_ping.evidence == Evidence.ICMP_REPLY
     assert not direct_ping.udp_sent and not direct_ping.direct_arp_sent
+
+
+async def test_mdns_reply_with_wrong_mac_falls_back_to_direct_arp(backend):
+    backend.neighbor.return_value = Neighbor(("REACHABLE",), OTHER_MAC)
+    backend.arp_probe.side_effect = [
+        ArpAttempt(sent=True, mdns_sent=True, mdns_reply=True),
+        ArpAttempt(sent=True),
+    ]
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS)
+    sample = await scanner.scan(Presence.PENDING_AWAY, departure_recheck=True)
+    assert sample.mdns_sent and not sample.mdns_reply
+    assert sample.direct_arp_sent
+    assert sample.evidence == Evidence.PROBE_ERROR
+    assert sample.issues == (Issue.MDNS_MAC_UNVERIFIED,)
+
+
+async def test_arp_during_ping_can_cancel_the_departure_recheck(backend):
+    backend.neighbor.return_value = None
+    reply = ArpReply(TARGET, PHONE_MAC, 1000, ArpTrigger.ICMP)
+    backend.ping_with_arp = AsyncMock(return_value=(False, ArpAttempt(reply=reply)))
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS)
+    sample = await scanner.scan(Presence.PENDING_AWAY, departure_recheck=True)
+    assert sample.icmp_attempted and not sample.icmp_reply
+    assert sample.arp_reply == reply and sample.evidence == Evidence.ARP_REPLY
+    assert not sample.no_reply and not sample.udp_sent and not sample.direct_arp_sent
+    backend.arp_probe.assert_not_awaited()
+    backend.ping.assert_not_awaited()
+
+
+async def test_icmp_only_never_requests_arp_even_without_a_neighbor(backend):
+    backend.neighbor.return_value = None
+    options = DEFAULT_PROBE_OPTIONS | {CONF_UDP: False, CONF_DIRECT_ARP: False}
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, options)
+    sample = await scanner.scan(Presence.HOME)
+    assert sample.icmp_attempted and sample.no_reply
+    backend.ping.assert_awaited_once()
+    backend.check_arp.assert_not_called()
+    backend.arp_probe.assert_not_awaited()
 
 
 async def test_udp_only_departure_recheck_probes_during_cooldown(backend):

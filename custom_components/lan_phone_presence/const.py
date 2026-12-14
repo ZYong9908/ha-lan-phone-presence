@@ -16,11 +16,13 @@ CONF_AWAY_WINDOW = "away_window"
 CONF_UDP_INTERVAL = "udp_interval"
 CONF_ARP_WAIT = "arp_wait"
 
+MDNS_PORT = 5353
+
 DEFAULT_PROBE_OPTIONS = {
     CONF_ICMP: True,
     CONF_UDP: True,
     CONF_DIRECT_ARP: True,
-    CONF_UDP_PORT: 5353,
+    CONF_UDP_PORT: MDNS_PORT,
     CONF_UDP_INTERVAL: 15,
     CONF_ARP_WAIT: 1.0,
 }

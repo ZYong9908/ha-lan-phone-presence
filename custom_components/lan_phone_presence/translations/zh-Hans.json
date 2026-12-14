@@ -53,14 +53,14 @@
       },
       "probe": {
         "title": "在离家探测选项",
-        "description": "在家时 UDP 最短间隔加倍。待确认时直接 ARP 复核至少间隔 30 秒。当前诊断代码为 {probe_issues}。",
+        "description": "端口 5353 向手机单播发送 mDNS 查询，其他端口使用普通 UDP 探测。在家时 UDP 最短间隔加倍。离家到期复核可跳过 mDNS 和直接 ARP 的间隔限制。当前诊断代码为 {probe_issues}。",
         "data": {
           "icmp_enabled": "启用 ICMP Ping",
-          "udp_enabled": "启用 UDP 探测",
+          "udp_enabled": "启用 UDP 探测（端口 5353 使用 mDNS）",
           "direct_arp_enabled": "启用待确认时的直接 ARP 复核",
           "udp_port": "UDP 目标端口",
           "udp_interval": "每台手机的 UDP 最短发送间隔（秒）",
-          "arp_wait": "单次探测的 ARP 等待时间（秒）"
+          "arp_wait": "单次探测的 ARP 和 mDNS 等待时间（秒）"
         }
       }
     },

@@ -20,9 +20,13 @@ class Evidence(StrEnum):
 
     ICMP_REPLY = "icmp_reply"
     ARP_REPLY = "arp_reply"
+    MDNS_REPLY = "mdns_reply"
     NEIGHBOR_CACHE = "neighbor_cache"
     NO_REPLY = "no_reply"
     PROBE_ERROR = "probe_error"
+
+
+FRESH_EVIDENCE = (Evidence.ICMP_REPLY, Evidence.ARP_REPLY, Evidence.MDNS_REPLY)
 
 
 class Issue(StrEnum):
@@ -42,12 +46,15 @@ class Issue(StrEnum):
     ARP_CAPTURE_DENIED = "arp_capture_denied"
     ARP_CAPTURE_FAILED = "arp_capture_failed"
     UDP_FAILED = "udp_failed"
+    MDNS_RECEIVE_FAILED = "mdns_receive_failed"
+    MDNS_MAC_UNVERIFIED = "mdns_mac_unverified"
     ARP_SEND_FAILED = "arp_send_failed"
 
 
 class ArpTrigger(StrEnum):
     """The probe whose receive window contained the reply."""
 
+    ICMP = "icmp"
     UDP = "udp"
     DIRECT_ARP = "direct_arp"
 
@@ -81,11 +88,13 @@ class ArpReply:
 
 @dataclass(frozen=True, slots=True)
 class ArpAttempt:
-    """Result of a UDP or direct ARP probe."""
+    """Result of an ARP observation window and any associated UDP probe."""
 
     sent: bool = False
     reply: ArpReply | None = None
     issue: Issue | None = None
+    mdns_sent: bool = False
+    mdns_reply: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +111,9 @@ class Sample:
     no_reply: bool = False
     issues: tuple[Issue, ...] = ()
     departure_recheck: bool = False
+    icmp_attempted: bool = False
+    mdns_sent: bool = False
+    mdns_reply: bool = False
 
     @property
     def evidence(self) -> Evidence | None:
@@ -110,6 +122,8 @@ class Sample:
             return Evidence.ICMP_REPLY
         if self.arp_reply is not None:
             return Evidence.ARP_REPLY
+        if self.mdns_reply:
+            return Evidence.MDNS_REPLY
         if self.issues:
             return Evidence.PROBE_ERROR
         if (

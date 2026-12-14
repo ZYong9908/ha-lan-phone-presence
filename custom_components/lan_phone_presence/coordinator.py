@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from time import monotonic
@@ -22,10 +23,12 @@ from .const import (
     MIN_HOME_SAMPLE_INTERVAL,
 )
 from .decision import PresenceDecision
-from .models import Decision, Evidence, Issue, Presence, Sample
+from .models import FRESH_EVIDENCE, Decision, Evidence, Issue, Presence, Sample
 from .scanner import PhoneScanner
 
 _LOGGER = logging.getLogger(__name__)
+_SCAN_HISTORY_SECONDS = 180
+_SCAN_HISTORY_LIMIT = 120
 
 
 class PresenceCoordinator(DataUpdateCoordinator[Decision]):
@@ -49,6 +52,10 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
         self.last_sample: Sample | None = None
         self.last_fresh_reply_at: str | None = None
         self.last_departure_recheck: tuple[str, Sample, str | None] | None = None
+        self.last_departure_scans: tuple[tuple[str, Sample], ...] = ()
+        self._recent_scans: deque[tuple[str, Sample]] = deque(
+            maxlen=_SCAN_HISTORY_LIMIT
+        )
         self.issues: tuple[Issue, ...] = ()
         self._scan_interval: int = options[CONF_SCAN_INTERVAL]
         self._home_scan_interval: int = options[CONF_HOME_SCAN_INTERVAL]
@@ -182,9 +189,19 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
                     sample,
                     self.last_fresh_reply_at,
                 )
-            if sample.evidence in (Evidence.ICMP_REPLY, Evidence.ARP_REPLY):
+            if sample.evidence in FRESH_EVIDENCE:
                 self.last_fresh_reply_at = observed_at
+            previous_state = self.decision.confirmed_state
             self._machine.observe(sample, observed_at)
+            self._recent_scans.append((observed_at, sample))
+            cutoff = sample.monotonic - _SCAN_HISTORY_SECONDS
+            while self._recent_scans[0][1].monotonic < cutoff:
+                self._recent_scans.popleft()
+            if (
+                previous_state != Presence.AWAY
+                and self.decision.confirmed_state == Presence.AWAY
+            ):
+                self.last_departure_scans = tuple(self._recent_scans)
             arrival = self._machine.arrival_started_at
             if arrival is None:
                 self._arrival_recheck_at = None

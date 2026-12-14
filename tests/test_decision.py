@@ -20,6 +20,19 @@ CACHED = Neighbor(("REACHABLE",), MAC)
 ARP_REPLY = ArpReply(IPv4Address("192.0.2.10"), MAC, 1000, ArpTrigger.UDP)
 
 
+def test_arp_and_mdns_in_one_scan_count_once_then_mdns_can_confirm_home():
+    machine = PresenceDecision(2, 30, 90)
+    combined = Sample(
+        0, udp_sent=True, mdns_sent=True, mdns_reply=True, arp_reply=ARP_REPLY
+    )
+    assert machine.observe(combined, "a").state == Presence.PENDING_HOME
+    assert machine.confirmed_decision.state == Presence.UNKNOWN
+    only_mdns = Sample(15, udp_sent=True, mdns_sent=True, mdns_reply=True)
+    confirmed = machine.observe(only_mdns, "b")
+    assert confirmed.state == Presence.HOME
+    assert confirmed.confirmation_evidence == Evidence.MDNS_REPLY
+
+
 def test_arrival_needs_distinct_fresh_scans():
     machine = PresenceDecision(2, 30, 90)
     assert machine.observe(Sample(0, udp_sent=True), "a").state == Presence.UNKNOWN

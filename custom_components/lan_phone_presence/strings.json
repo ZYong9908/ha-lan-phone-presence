@@ -53,14 +53,14 @@
       },
       "probe": {
         "title": "Presence probe settings",
-        "description": "The minimum UDP interval doubles while home. Candidate ARP checks are at least 30 seconds apart. Current diagnostic codes are {probe_issues}.",
+        "description": "Port 5353 sends a targeted mDNS query. Other ports use a plain UDP probe. The UDP interval doubles while home. The final departure check can bypass the mDNS and direct ARP intervals. Current diagnostic codes are {probe_issues}.",
         "data": {
           "icmp_enabled": "Enable ICMP ping",
-          "udp_enabled": "Enable UDP probe",
+          "udp_enabled": "Enable UDP probe (mDNS on port 5353)",
           "direct_arp_enabled": "Enable direct ARP confirmation while pending",
           "udp_port": "UDP destination port",
           "udp_interval": "Minimum UDP interval per phone (seconds)",
-          "arp_wait": "ARP reply wait per probe (seconds)"
+          "arp_wait": "ARP and mDNS reply window per probe (seconds)"
         }
       }
     },

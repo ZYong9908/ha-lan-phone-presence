@@ -311,6 +311,7 @@ async def test_adaptive_polling_from_arrival_to_departure(
     ("probe_result", "published", "evidence"),
     [
         ("reply", "home", "arp_reply"),
+        ("mdns", "home", "mdns_reply"),
         ("miss", "away", "neighbor_cache"),
         ("failure", "home", "probe_error"),
     ],
@@ -324,15 +325,17 @@ async def test_departure_recheck_preserves_its_diagnostics(
     entry = (await add_phone(hass, expected_mac=MAC))["result"]
     await hass.async_block_till_done(wait_background_tasks=True)
     coordinator = entry.runtime_data
+    clock.return_value += 300
+    await coordinator.async_refresh()
     last_reply = coordinator.last_fresh_reply_at
     assert last_reply is not None
     assert hass.states.get(ENTITY).state == "home"
 
     backend.ping.return_value = False
-    clock.return_value = 1020
+    clock.return_value = 1320
     await coordinator.async_refresh()
     assert coordinator.decision.state == "pending_away"
-    clock.return_value = 1087
+    clock.return_value = 1387
     await coordinator.async_refresh()
     assert coordinator.last_sample.direct_arp_sent
     assert hass.states.get(ENTITY).state == "home"
@@ -340,24 +343,29 @@ async def test_departure_recheck_preserves_its_diagnostics(
     assert delay == 3
 
     backend.arp_probe.reset_mock()
-    if probe_result == "reply":
-        backend.arp_probe.return_value = ArpAttempt(
-            sent=True,
-            reply=ArpReply(
-                IPv4Address(FIRST),
-                bytes.fromhex(MAC.replace(":", "")),
-                1000,
-                ArpTrigger.DIRECT_ARP,
-            ),
-        )
-    elif probe_result == "failure":
-        backend.arp_probe.return_value = ArpAttempt(issue=Issue.ARP_SEND_FAILED)
+
+    def replay_probe(target, route, mac, trigger, window, port):
+        if trigger == ArpTrigger.UDP:
+            return ArpAttempt(
+                sent=True, mdns_sent=True, mdns_reply=probe_result == "mdns"
+            )
+        if probe_result == "reply":
+            return ArpAttempt(
+                sent=True, reply=ArpReply(target, mac, 1000, ArpTrigger.DIRECT_ARP)
+            )
+        if probe_result == "failure":
+            return ArpAttempt(issue=Issue.ARP_SEND_FAILED)
+        return ArpAttempt(sent=True)
+
+    backend.arp_probe.side_effect = replay_probe
 
     clock.return_value += delay
     job.target(utcnow())
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert backend.arp_probe.await_count == 1
-    assert backend.arp_probe.await_args.args[3] == ArpTrigger.DIRECT_ARP
+    triggers = [ArpTrigger.UDP]
+    if probe_result != "mdns":
+        triggers.append(ArpTrigger.DIRECT_ARP)
+    assert [call.args[3] for call in backend.arp_probe.await_args_list] == triggers
     assert hass.states.get(ENTITY).state == published
     report = await async_get_config_entry_diagnostics(hass, entry)
     recheck = report["last_departure_recheck"]
@@ -365,18 +373,29 @@ async def test_departure_recheck_preserves_its_diagnostics(
     assert recheck["neighbor_after"] == ["REACHABLE"]
     assert recheck["preceding_fresh_reply_at"] == last_reply
     assert recheck["valid_no_reply"] == (probe_result == "miss")
+    assert recheck["mdns_sent"] and recheck["mdns_reply"] == (probe_result == "mdns")
     assert recheck["checked_at"] is not None
     if probe_result == "failure":
         assert recheck["issues"] == [Issue.ARP_SEND_FAILED]
-    if probe_result == "reply":
+    if probe_result in ("reply", "mdns"):
         assert report["last_fresh_reply_at"] == recheck["checked_at"]
         assert hass.states.get(ENTITY).attributes[ATTR_CONFIRMED_AT] == "prior"
 
+    departure_scans = report["last_departure_scans"]
+    if probe_result == "miss":
+        assert len(departure_scans) == 4
+        assert departure_scans[0]["checked_at"] == last_reply
+        assert departure_scans[-1]["departure_recheck"]
+    else:
+        assert departure_scans == []
+
     clock.return_value += 5
+    backend.arp_probe.side_effect = None
     backend.arp_probe.return_value = ArpAttempt(sent=True)
     await coordinator.async_refresh()
     report = await async_get_config_entry_diagnostics(hass, entry)
     assert report["last_departure_recheck"] == recheck
+    assert report["last_departure_scans"] == departure_scans
     assert FIRST not in str(report)
     assert MAC not in str(report)
 
