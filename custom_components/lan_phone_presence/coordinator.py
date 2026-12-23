@@ -51,6 +51,8 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
         self.scanner = scanner
         self.last_sample: Sample | None = None
         self.last_fresh_reply_at: str | None = None
+        self.icmp_attempts = 0
+        self.passive_checks = 0
         self.last_departure_recheck: tuple[str, Sample, str | None] | None = None
         self.last_departure_scans: tuple[tuple[str, Sample], ...] = ()
         self._recent_scans: deque[tuple[str, Sample]] = deque(
@@ -64,6 +66,7 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
             options[CONF_HOME_HITS],
             options[CONF_HOME_WINDOW],
             options[CONF_AWAY_WINDOW],
+            expected_mac=scanner.expected_mac,
             home_sample_interval=(
                 self._arrival_recheck_interval or MIN_HOME_SAMPLE_INTERVAL
             ),
@@ -82,6 +85,11 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
     def decision(self) -> Decision:
         """Return the current decision, including its confirmation phase."""
         return self._machine.decision
+
+    @property
+    def last_neighbor_renewal_at(self) -> str | None:
+        """Return when the kernel last helped maintain the home state."""
+        return self._machine.last_neighbor_renewal_at
 
     @callback
     def async_restore(
@@ -153,7 +161,7 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
             delay = self._home_scan_interval
         else:
             delay = self._scan_interval
-        departure_due = self._machine.departure_due_at
+        departure_due = self._machine.active_check_due_at
         if departure_due is not None and departure_due > now:
             delay = min(delay, departure_due - now)
         self._cancel_poll = async_call_later(self.hass, delay, self._poll_job)
@@ -168,19 +176,22 @@ class PresenceCoordinator(DataUpdateCoordinator[Decision]):
             self._arrival_recheck_at = None
 
         previous_arrival = self._machine.arrival_started_at
-        departure_due = self._machine.departure_due_at
+        departure_due = self._machine.active_check_due_at
         assert self.config_entry is not None
         self._scan_task = self.config_entry.async_create_background_task(
             self.hass,
             self.scanner.scan(
                 self.decision.state,
                 departure_recheck=departure_due is not None and now >= departure_due,
+                passive_mac=self._machine.passive_mac(now),
             ),
             "LAN Phone Presence scan",
         )
         try:
             sample = await self._scan_task
             self.last_sample = sample
+            self.icmp_attempts += int(sample.icmp_attempted)
+            self.passive_checks += int(sample.passive_check)
             self._report_issues(sample.issues)
             observed_at = utcnow().isoformat()
             if sample.departure_recheck:

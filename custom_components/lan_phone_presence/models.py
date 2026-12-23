@@ -74,6 +74,11 @@ class Neighbor:
 
     states: tuple[str, ...]
     mac: bytes | None
+    confirmed_age: int | None = None
+
+    def reachable_for(self, mac: bytes | None) -> bool:
+        """Check a dynamic, reachable mapping for one known phone."""
+        return mac is not None and self.mac == mac and self.states == ("REACHABLE",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +119,7 @@ class Sample:
     icmp_attempted: bool = False
     mdns_sent: bool = False
     mdns_reply: bool = False
+    passive_check: bool = False
 
     @property
     def evidence(self) -> Evidence | None:

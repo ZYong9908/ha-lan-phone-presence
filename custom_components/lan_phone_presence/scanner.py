@@ -42,6 +42,11 @@ class PhoneScanner:
         self.route: Route | None = None
         self.capture_issue: Issue | None = None
 
+    @property
+    def expected_mac(self) -> bytes | None:
+        """Return the optional identity pinned in the phone settings."""
+        return self._mac
+
     async def _get_route(self) -> Route:
         try:
             route = await self._network.route(self._target)
@@ -74,7 +79,13 @@ class PhoneScanner:
         self.capture_issue = result.issue if result.issue in _CAPTURE_ISSUES else None
         return result
 
-    async def scan(self, state: Presence, *, departure_recheck: bool = False) -> Sample:
+    async def scan(
+        self,
+        state: Presence,
+        *,
+        departure_recheck: bool = False,
+        passive_mac: bytes | None = None,
+    ) -> Sample:
         """Combine current ICMP, ARP and mDNS replies into one sample."""
         try:
             route = await self._get_route()
@@ -85,6 +96,19 @@ class PhoneScanner:
 
         issues: list[Issue] = []
         before = await self._neighbor(route, issues)
+        if (
+            state == Presence.HOME
+            and not departure_recheck
+            and before is not None
+            and before.reachable_for(passive_mac)
+            and (self._mac is None or self._mac == passive_mac)
+        ):
+            return Sample(
+                self._clock(),
+                neighbor_before=before,
+                neighbor_after=before,
+                passive_check=True,
+            )
         after = None
         ping_reply = False
         ping_miss = False

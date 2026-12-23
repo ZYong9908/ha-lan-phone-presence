@@ -16,6 +16,7 @@ from custom_components.lan_phone_presence.const import (
     DEFAULT_PROBE_OPTIONS,
     MDNS_PORT,
 )
+from custom_components.lan_phone_presence.decision import PresenceDecision
 from custom_components.lan_phone_presence.mdns import (
     matches_service_response,
     service_query,
@@ -29,6 +30,7 @@ from custom_components.lan_phone_presence.models import (
     Neighbor,
     Presence,
     Route,
+    Sample,
 )
 from custom_components.lan_phone_presence.scanner import PhoneScanner
 
@@ -342,6 +344,121 @@ async def test_probe_schedule_and_cache_have_distinct_evidence(backend):
     assert not direct_ping.udp_sent and not direct_ping.direct_arp_sent
 
 
+async def test_passive_home_skips_all_packets_and_never_skips_final_check(backend):
+    backend.neighbor.return_value = Neighbor(("REACHABLE",), PHONE_MAC, 4)
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS)
+    sample = await scanner.scan(Presence.HOME, passive_mac=PHONE_MAC)
+    assert sample.passive_check and sample.evidence == Evidence.NEIGHBOR_CACHE
+    assert not sample.icmp_attempted and not sample.no_reply
+    backend.ping.assert_not_awaited()
+    backend.arp_probe.assert_not_awaited()
+    backend.neighbor.assert_awaited_once()
+    check = await scanner.scan(
+        Presence.HOME, passive_mac=PHONE_MAC, departure_recheck=True
+    )
+    assert check.icmp_attempted and not check.passive_check
+    assert check.udp_sent and check.direct_arp_sent and check.no_reply
+    backend.ping.assert_awaited_once()
+
+
+async def test_quiet_home_then_silent_phone_with_aging_cache(backend):
+    """Run both layers with a clock, including the actual probe count."""
+    now = 0
+    scanner = PhoneScanner(
+        backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS, lambda: now
+    )
+    machine = PresenceDecision(2, 30, 90, expected_mac=PHONE_MAC)
+    machine.observe(Sample(-5, icmp_reply=True), "first")
+    machine.observe(Sample(0, icmp_reply=True), "home")
+
+    async def poll(age):
+        backend.neighbor.return_value = Neighbor(("REACHABLE",), PHONE_MAC, age)
+        due = machine.active_check_due_at
+        sample = await scanner.scan(
+            machine.decision.state,
+            passive_mac=machine.passive_mac(now),
+            departure_recheck=due is not None and now >= due,
+        )
+        machine.observe(sample, str(now))
+        return sample
+
+    backend.ping.return_value = True
+    for now in range(20, 601, 20):
+        # One stable mapping between successful echoes. The clock advances
+        # even if the neighbor table does not transition through STALE.
+        await poll(now % 60 or 60)
+        assert machine.confirmed_decision.state == Presence.HOME
+    assert backend.ping.await_count == 10
+    backend.arp_probe.assert_not_awaited()
+
+    backend.ping.return_value = False
+    for now in (620, 640, 660, 665, 670, 675, 680, 685):
+        await poll(now - 600)
+        assert machine.confirmed_decision.state == Presence.HOME
+    assert machine.active_check_due_at == 690
+    now = 690
+    final = await poll(90)
+    assert final.departure_recheck and final.icmp_attempted
+    assert final.udp_sent and final.direct_arp_sent
+    assert machine.decision.state == Presence.AWAY
+
+
+async def test_kernel_renewals_without_echo_then_confirmed_loss(backend):
+    now = 0
+    scanner = PhoneScanner(
+        backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS, lambda: now
+    )
+    machine = PresenceDecision(2, 30, 90, expected_mac=PHONE_MAC)
+    machine.observe(Sample(-5, icmp_reply=True), "first")
+    machine.observe(Sample(0, icmp_reply=True), "home")
+    for now in range(20, 601, 20):
+        # Each read sees a different confirmation, one second before the poll.
+        backend.neighbor.return_value = Neighbor(("REACHABLE",), PHONE_MAC, 1)
+        sample = await scanner.scan(
+            machine.decision.state, passive_mac=machine.passive_mac(now)
+        )
+        machine.observe(sample, str(now))
+        assert sample.passive_check
+        assert machine.decision.state == Presence.HOME
+    backend.ping.assert_not_awaited()
+    backend.arp_probe.assert_not_awaited()
+    backend.neighbor.return_value = Neighbor(("FAILED",), None)
+    backend.ping_with_arp = AsyncMock(return_value=(False, ArpAttempt()))
+    assert machine.active_check_due_at == 689
+    for now in (620, 640, 660, 680, 689):
+        sample = await scanner.scan(
+            machine.decision.state,
+            passive_mac=machine.passive_mac(now),
+            departure_recheck=now >= machine.active_check_due_at,
+        )
+        machine.observe(sample, str(now))
+        assert sample.icmp_attempted
+        assert machine.confirmed_decision.state == (
+            Presence.HOME if now < 689 else Presence.AWAY
+        )
+
+
+@pytest.mark.parametrize(
+    ("state", "neighbor"),
+    [
+        (Presence.AWAY, Neighbor(("REACHABLE",), PHONE_MAC)),
+        (Presence.PENDING_HOME, Neighbor(("REACHABLE",), PHONE_MAC)),
+        (Presence.PENDING_AWAY, Neighbor(("REACHABLE",), PHONE_MAC)),
+        (Presence.HOME, Neighbor(("DELAY",), PHONE_MAC)),
+        (Presence.HOME, Neighbor(("STALE",), PHONE_MAC)),
+        (Presence.HOME, Neighbor(("REACHABLE",), OTHER_MAC)),
+    ],
+)
+async def test_active_probe_needed_without_stable_matching_home(
+    backend, state, neighbor
+):
+    backend.neighbor.return_value = neighbor
+    scanner = PhoneScanner(backend, TARGET, PHONE_MAC, DEFAULT_PROBE_OPTIONS)
+    sample = await scanner.scan(state, passive_mac=PHONE_MAC)
+    assert sample.icmp_attempted and not sample.passive_check
+    backend.ping.assert_awaited_once()
+
+
 async def test_mdns_reply_with_wrong_mac_falls_back_to_direct_arp(backend):
     backend.neighbor.return_value = Neighbor(("REACHABLE",), OTHER_MAC)
     backend.arp_probe.side_effect = [
@@ -441,6 +558,8 @@ async def test_linux_route_must_be_on_link(monkeypatch, routes, issue):
 
 @pytest.fixture
 def busybox_ip(monkeypatch):
+    # The command and its output are mocked here, including the target OS.
+    monkeypatch.setattr(network, "sys", Mock(platform="linux"))
     calls = AsyncMock()
     monkeypatch.setattr(network, "_run", calls)
     backend = network.LinuxNetwork()
@@ -468,19 +587,35 @@ async def test_busybox_ip_queries_interface_and_neighbor(busybox_ip):
         ),
         (
             0,
-            b"192.0.2.10 lladdr 02:00:00:00:00:10 used 0/0/0 probes 0 REACHABLE\n",
+            b"192.0.2.10 lladdr 02:00:00:00:00:10 used 1/7/3 probes 0 REACHABLE\n",
             b"",
         ),
     ]
     route = await backend.route(TARGET)
     assert route == ROUTE
-    assert await backend.neighbor(TARGET, route) == Neighbor(("REACHABLE",), PHONE_MAC)
+    assert await backend.neighbor(TARGET, route) == Neighbor(
+        ("REACHABLE",), PHONE_MAC, 7
+    )
     assert [call.args[1:3] for call in calls.await_args_list] == [
         ("-j", "-4"),
         ("-4", "route"),
         ("link", "show"),
         ("-4", "neigh"),
     ]
+
+
+async def test_iproute_neighbor_confirmation_uses_statistics(busybox_ip):
+    backend, calls = busybox_ip
+    calls.return_value = (
+        0,
+        b'[{"dst":"192.0.2.10","lladdr":"02:00:00:00:00:10","used":0,'
+        b'"confirmed":12,"updated":2,"state":["REACHABLE"]}]',
+        b"",
+    )
+    assert await backend.neighbor(TARGET, ROUTE) == Neighbor(
+        ("REACHABLE",), PHONE_MAC, 12
+    )
+    assert calls.await_args.args[1:4] == ("-j", "-s", "-4")
 
 
 @pytest.mark.parametrize(

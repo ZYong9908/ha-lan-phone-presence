@@ -300,6 +300,14 @@ async def test_adaptive_polling_from_arrival_to_departure(
     else:
         await advance(2, False, "pending_home", "unknown", 5)
         await advance(5, True, "home", "home", 20)
+    before = backend.ping.await_count
+    await advance(20, False, "home", "home", 20)
+    await advance(20, False, "home", "home", 20)
+    assert backend.ping.await_count == before
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["passive_checks"] == 2
+    assert diagnostics["icmp_attempts"] == before
+    assert diagnostics["latest_scan"]["passive_check"]
     await advance(20, False, "pending_away", "home", 5)
     await advance(5, True, "home", "home", 20)
     _, _, cancel = timers[-1]
@@ -327,12 +335,13 @@ async def test_departure_recheck_preserves_its_diagnostics(
     coordinator = entry.runtime_data
     clock.return_value += 300
     await coordinator.async_refresh()
+    assert coordinator.last_sample.departure_recheck
     last_reply = coordinator.last_fresh_reply_at
     assert last_reply is not None
     assert hass.states.get(ENTITY).state == "home"
 
     backend.ping.return_value = False
-    clock.return_value = 1320
+    clock.return_value = 1360
     await coordinator.async_refresh()
     assert coordinator.decision.state == "pending_away"
     clock.return_value = 1387
@@ -371,6 +380,7 @@ async def test_departure_recheck_preserves_its_diagnostics(
     recheck = report["last_departure_recheck"]
     assert recheck["evidence"] == evidence
     assert recheck["neighbor_after"] == ["REACHABLE"]
+    assert recheck["neighbor_matches_expected_mac"] is True
     assert recheck["preceding_fresh_reply_at"] == last_reply
     assert recheck["valid_no_reply"] == (probe_result == "miss")
     assert recheck["mdns_sent"] and recheck["mdns_reply"] == (probe_result == "mdns")
@@ -554,8 +564,19 @@ async def test_recorder_gets_rows_only_for_confirmed_states(
     assert rows == 2
     clock.return_value += 20
     backend.ping.return_value = False
+    original = backend.neighbor.return_value
+    backend.neighbor.return_value = Neighbor(("DELAY",), original.mac)
     await coordinator.async_refresh()
     assert coordinator.decision.state == "pending_away"
+    assert hass.states.get(ENTITY) is state
+    backend.neighbor.return_value = Neighbor(("REACHABLE",), original.mac, 1)
+    clock.return_value += 5
+    await coordinator.async_refresh()
+    assert coordinator.decision.state == "home"
+    assert coordinator.last_neighbor_renewal_at is not None
+    report = await async_get_config_entry_diagnostics(hass, entry)
+    assert report["latest_scan"]["neighbor_confirmed_age_s"] == 1
+    assert report["latest_scan"]["neighbor_matches_expected_mac"] is None
     assert hass.states.get(ENTITY) is state
     backend.ping.return_value = True
     for _ in range(5):

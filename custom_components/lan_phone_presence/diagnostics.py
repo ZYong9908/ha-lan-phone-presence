@@ -8,9 +8,17 @@ from .models import Sample
 from .polling import async_get_polling_settings
 
 
-def _scan_diagnostics(sample: Sample) -> dict:
+def _scan_diagnostics(sample: Sample, expected_mac: bytes | None) -> dict:
+    neighbor = sample.neighbor_after
     return {
         "evidence": sample.evidence,
+        "passive_check": sample.passive_check,
+        "neighbor_confirmed_age_s": neighbor.confirmed_age if neighbor else None,
+        "neighbor_matches_expected_mac": (
+            neighbor.mac == expected_mac
+            if neighbor and neighbor.mac and expected_mac
+            else None
+        ),
         "icmp_attempted": sample.icmp_attempted,
         "icmp_reply": sample.icmp_reply,
         "udp_sent": sample.udp_sent,
@@ -47,7 +55,7 @@ async def async_get_config_entry_diagnostics(
         checked_at, checked_sample, preceding_reply_at = (
             coordinator.last_departure_recheck
         )
-        recheck = _scan_diagnostics(checked_sample) | {
+        recheck = _scan_diagnostics(checked_sample, scanner.expected_mac) | {
             "checked_at": checked_at,
             "preceding_fresh_reply_at": preceding_reply_at,
         }
@@ -61,10 +69,17 @@ async def async_get_config_entry_diagnostics(
         "confirmed_state": coordinator.decision.confirmed_state,
         "pending_reason": coordinator.decision.pending_reason,
         "last_fresh_reply_at": coordinator.last_fresh_reply_at,
-        "latest_scan": _scan_diagnostics(sample) if sample is not None else None,
+        "last_neighbor_renewal_at": coordinator.last_neighbor_renewal_at,
+        "icmp_attempts": coordinator.icmp_attempts,
+        "passive_checks": coordinator.passive_checks,
+        "latest_scan": (
+            _scan_diagnostics(sample, scanner.expected_mac)
+            if sample is not None
+            else None
+        ),
         "last_departure_recheck": recheck,
         "last_departure_scans": [
-            _scan_diagnostics(scan) | {"checked_at": observed_at}
+            _scan_diagnostics(scan, scanner.expected_mac) | {"checked_at": observed_at}
             for observed_at, scan in coordinator.last_departure_scans
         ],
     }

@@ -268,10 +268,13 @@ def _text_neighbors(output: str) -> list[dict]:
         if not fields:
             continue
         mac = re.search(r"(?<!\S)lladdr\s+(\S+)", line)
+        # BusyBox prints seconds since used/confirmed/updated, in that order.
+        ages = re.search(r"\bused\s+\d+/(\d+)/\d+\b", line)
         rows.append(
             {
                 "dst": fields[0],
                 "lladdr": mac[1] if mac else None,
+                "confirmed": int(ages[1]) if ages else None,
                 "state": [field for field in fields if field in _NEIGHBOR_STATES],
             }
         )
@@ -287,14 +290,20 @@ class LinuxNetwork:
         self._ip_text = False
 
     async def _ip_rows(
-        self, issue: Issue, *args: str, parse_text: Callable[[str], list[dict]]
+        self,
+        issue: Issue,
+        *args: str,
+        parse_text: Callable[[str], list[dict]],
+        statistics: bool = False,
     ) -> list[dict]:
         if sys.platform != "linux":
             raise ProbeError(Issue.UNSUPPORTED_PLATFORM)
         if self._ip is None:
             raise ProbeError(Issue.IP_MISSING)
         try:
-            command_args = args if self._ip_text else ("-j", *args)
+            # BusyBox already includes neighbor ages in its plain text output.
+            flags = ("-j", "-s") if statistics else ("-j",)
+            command_args = args if self._ip_text else (*flags, *args)
             code, stdout, stderr = await _run(self._ip, *command_args)
             if not self._ip_text and code:
                 error = stdout + stderr
@@ -374,6 +383,7 @@ class LinuxNetwork:
             "dev",
             route.interface,
             parse_text=_text_neighbors,
+            statistics=True,
         )
         for row in rows:
             if row.get("dst") != str(target):
@@ -383,7 +393,10 @@ class LinuxNetwork:
                 states = states.split()
             try:
                 mac = parse_mac(row["lladdr"]) if row.get("lladdr") else None
-                return Neighbor(tuple(states), mac)
+                age = row.get("confirmed")
+                if type(age) is not int or age < 0:
+                    age = None
+                return Neighbor(tuple(states), mac, age)
             except (TypeError, ValueError) as err:
                 raise ProbeError(Issue.NEIGHBOR_LOOKUP_FAILED) from err
         return None

@@ -42,6 +42,12 @@ PYTHONPATH="$CORE_SOURCE:$CORE_SOURCE/packages/hassfest" \
 
 The suite covers shared settings, adaptive polling, independent phone scans, IPv4 routes, ARP filtering, and restoration. It checks that pending decisions add no Recorder rows, concurrent replies count once, and a fresh reply, a valid unanswered check, and an error each produce the expected result during departure recheck. mDNS tests cover the source IP and port, transaction ID, question, compressed names, malformed records, TTL, MAC conflicts and receive failures.
 
+## 0.1.5 regression checks
+
+The scanner and decision tests use a controlled clock. With a reachable MAC and no intervening kernel confirmations, 30 polls over ten simulated minutes should send 10 pings when each active ping succeeds. A new kernel confirmation before every poll should let all 30 checks stay local. These are test scenarios. Actual traffic depends on neighbor state, phone responses and other LAN traffic.
+
+Check that a sleeping phone can stay home across repeated renewals, an old mapping cannot keep moving the deadline, and an active check still runs when reachability is lost. A matching neighbor alone must never confirm arrival. The Linux smoke test also checks the live confirmation age and a packet-free home scan. The Recorder test verifies that kernel renewals leave the published state unchanged.
+
 ## Files in this repository
 
 | Area | Files |

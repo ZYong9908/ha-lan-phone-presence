@@ -45,6 +45,13 @@ async def smoke_network(config_dir, peer):
     assert route.interface == "ha-test0"
     assert network.check_arp(route) is None
     assert await network.ping(target, route)
+    neighbor = await network.neighbor(target, route)
+    assert neighbor is not None and neighbor.reachable_for(mac), neighbor
+    assert neighbor.confirmed_age is not None, neighbor
+    scanner = PhoneScanner(network, target, mac, DEFAULT_PROBE_OPTIONS)
+    quiet = await scanner.scan(Presence.HOME, passive_mac=mac)
+    assert quiet.passive_check and not quiet.icmp_attempted, quiet
+    assert not quiet.udp_sent and not quiet.direct_arp_sent
 
     async def peer_icmp(value):
         await run(
@@ -60,7 +67,6 @@ async def smoke_network(config_dir, peer):
     await peer_icmp(1)
     assert not await network.ping(target, route)
     await run("ip", "-4", "neigh", "del", ADDRESS, "dev", route.interface)
-    scanner = PhoneScanner(network, target, mac, DEFAULT_PROBE_OPTIONS)
     passive = await scanner.scan(Presence.HOME)
     assert passive.arp_reply and passive.arp_reply.trigger == ArpTrigger.ICMP, passive
     assert passive.icmp_attempted and not passive.icmp_reply

@@ -25,14 +25,14 @@ You can save or reconfigure an entry while the phone is offline. The background 
 
 | Option | Default |
 | --- | --- |
-| ICMP | Enabled, one ping with a 1 s reply deadline |
+| ICMP | Enabled, one ping per active check with a 1 s reply deadline |
 | UDP | Enabled, targeted mDNS query on port 5353 |
 | Direct ARP confirmation | Enabled while pending, at least 30 s apart except at the departure deadline |
-| Home polling | 20 s after each completed scan while home |
+| Home polling | 20 s after each completed scan, with local neighbor checks while recently confirmed |
 | Away, unknown, or pending polling | 5 s after each completed scan |
 | First arrival recheck | 3 s after the first fresh result when confirming arrival |
 | Arrival | Two fresh scans within 30 s |
-| Departure | 90 s without fresh evidence, followed by an active recheck |
+| Departure | 90 s since the last valid reply or kernel reconfirmation, followed by an active recheck |
 | Minimum UDP interval | 15 s per phone, doubled while stably home, with an exception for the final departure check |
 | ARP and mDNS receive window | 1 s per probe, configurable from 0.1 to 1 s |
 
@@ -40,16 +40,20 @@ Open **Configure** for any phone and choose **Shared polling and confirmation** 
 
 The first arrival recheck runs once per confirmation window. Further scans use the away or pending interval until arrival is confirmed. Set the recheck delay to 0 to use the regular interval throughout.
 
-Restart Home Assistant after upgrading from 0.1.3 to 0.1.4. Your phones, entities and polling settings carry over. Phones with UDP enabled on port 5353 automatically use mDNS. Other ports retain the four-byte `ping` payload.
+Restart Home Assistant after upgrading from 0.1.4 to 0.1.5. Your phones, entities and polling settings carry over. For best results configure the phone's Wi-Fi MAC. If omitted, the integration learns an address from a valid reply while home and must learn it again after a restart.
 
 ## How the observation works
 
-**Each scan counts at most once.** An accepted ICMP, ARP or mDNS reply provides fresh evidence. Even if the same scan receives both ARP and mDNS replies, arrival still requires another successful scan. A cached neighbor or a successful send cannot refresh presence.
+**Arrival requires replies in separate scans.** By default, two scans within 30 seconds must receive valid ICMP, ARP or mDNS replies. Multiple replies in one scan count once. The neighbor table alone cannot change an away or unknown phone to home.
+
+**While home, check the local neighbor table first.** During the first half of the departure window after a valid confirmation (45 seconds by default), a matching `REACHABLE` MAC lets the scanner skip ping, UDP and direct ARP. With 20-second polling and an unchanged reachable mapping, checks at 20 and 40 seconds are local and the 60-second check is active. A missing or unhealthy mapping prompts an active check immediately.
+
+The kernel can confirm reachability outside the scanner's receive windows. The integration uses the confirmation age from `ip neigh` to date each new confirmation. When the age is unavailable, the same MAC must move from `STALE`, `DELAY` or `PROBE` to `REACHABLE`. Repeated reads of an old mapping, `DELAY` alone and successful sends cannot extend presence. Proxy replies on the network can still affect the result.
 
 1. **Ping first.** If UDP or direct ARP is enabled and the system needs to resolve or probe the neighbor, the integration also listens for ARP during ping. A phone can answer address resolution while ignoring echo requests.
 2. **Try mDNS if needed.** After an unanswered ping or when ICMP is disabled, the scanner can send a rate-limited, direct unicast query for `_services._dns-sd._udp.local.` to the phone on UDP 5353 and listen for ARP at the same time. A reply must come from the target IP and port 5353, repeat the transaction ID and question, and contain a valid service-type PTR answer with a positive TTL. Other UDP ports only trigger an ARP observation window.
 3. **Check with direct ARP.** During a pending decision, the scanner can send a direct ARP request if the earlier probes yielded no fresh evidence. An ARP reply must come from the target IP, match the optional expected MAC and be addressed to the local interface. If configured, the expected MAC must also match the current neighbor mapping for ICMP and mDNS replies to count.
-4. **Recheck before departure.** After a valid miss while home, the scanner checks for 90 seconds of silence from the last fresh reply by default. At the deadline it retries enabled probes in order, bypassing the normal mDNS and direct ARP intervals as needed. Any fresh reply cancels departure. The sensor publishes `away` only after a valid unanswered recheck. A probe error without fresh evidence restarts the timer on the next valid miss.
+4. **Recheck before departure.** At the deadline the scanner retries enabled probes in order, bypassing the normal mDNS and direct ARP intervals as needed. The sensor publishes `away` only after a valid unanswered recheck with no new kernel confirmation. A probe error without fresh evidence restarts the timer on the next valid miss.
 
 Some phones have no advertised services or ignore unicast queries while asleep. A single unanswered mDNS query cannot confirm departure. For ICMP-only observation, disable both UDP and direct ARP in the options.
 
@@ -66,6 +70,8 @@ The sensor reports the last confirmed state, its confirmation time, and the evid
 Choose **Download diagnostics** on the phone entry. `latest_scan` shows the latest scan and `last_departure_recheck` shows the most recent active recheck. Each confirmed departure saves up to 120 scans from the preceding 180 seconds, including the final check, in `last_departure_scans`. This snapshot survives a return home until the next confirmed departure, entry reload or Home Assistant restart. It stays in memory. Diagnostics omit the phone IP, MAC and advertised service names.
 
 Check `mdns_sent` and `mdns_reply` to distinguish sending a query from accepting a reply. `arp_observed_in` indicates whether an ARP reply arrived during `icmp`, `udp` or `direct_arp`. Compare `checked_at`, `neighbor_before`, `neighbor_after` and `valid_no_reply` to reconstruct the scans leading up to departure.
+
+`icmp_attempts` and `passive_checks` count ping attempts and local-only checks since the entry loaded. `passive_check` identifies a local-only scan. `neighbor_confirmed_age_s` gives seconds since kernel confirmation, and `neighbor_matches_expected_mac` compares the mapping with the configured MAC. Either can be `null` when unavailable. `last_neighbor_renewal_at` records when the integration accepted a new kernel confirmation. `last_fresh_reply_at` still tracks direct replies only. These fields stay in diagnostics.
 
 - `arp_capture_denied` indicates socket access was denied. Check `CAP_NET_RAW`. `arp_capture_failed` indicates the capture or kernel timestamps are unavailable.
 - `ping_missing`, `ping_failed`, and `ping_timeout` indicate a missing command, a process error, or a timeout of the process itself.
