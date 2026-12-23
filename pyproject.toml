@@ -1,10 +1,16 @@
 [dependency-groups]
+# The HA test fixtures patch habluetooth.util.recover_adapter even for
+# non-Bluetooth integrations. Use the versions shipped by each Core release.
 dev = [
     "pytest-homeassistant==2026.12.0",
+    "habluetooth==7.2.1",
+    "bluetooth-auto-recovery==1.6.4",
     {include-group = "tools"},
 ]
 compat = [
     "pytest-homeassistant-custom-component==0.13.375",
+    "habluetooth==7.1.2",
+    "bluetooth-auto-recovery==1.6.4",
     {include-group = "tools"},
 ]
 tools = [
